@@ -1,17 +1,5 @@
-data/bronze/
-data/silver/
-data/research/
-data/mlb/
-data/props/
-data/raw/
-data/backtest/singleBets.csv
-data/backtest/slate_cache/
-data/backtest/environment_cache/
-data/odds/*.json
-data/historical/nba_historical_odds.parquet
-data/historical/nba_props.parquet
+data/
 notebooks/nba/line_movement_analysis/reports/2026-10-24/quotes_normalized.csv
-data/.odds_db_locks/
 src/data/
 artifacts/mlb/
 .ipynb_checkpoints/
@@ -24,5 +12,5 @@ artifacts/models/
 .env
 .worktrees/
 artifacts/nba/
-nba_game_simulator/rotation_ticks.parquet
-nba_game_simulator/rotation_process.json
+nba_simulator/rotation_ticks.parquet
+nba_simulator/rotation_process.json
