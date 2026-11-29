@@ -16,7 +16,16 @@ import sys
 from datetime import date
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[1]
+
+def _repo_root() -> Path:
+    here = Path(__file__).resolve()
+    for candidate in (here, *here.parents):
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    raise RuntimeError(f"could not find repo root from {here}")
+
+
+REPO = _repo_root()
 _LINE_MOVEMENT = REPO / "notebooks" / "nba" / "line_movement_analysis" / "src"
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))

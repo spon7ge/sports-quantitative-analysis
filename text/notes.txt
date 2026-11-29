@@ -41,10 +41,10 @@ python -m src.scrapers.run_all_odds --league nba --every 15
 ------------------------------------------------------------------------------------------------------------------------------------------------------------
 if prizepicks fails 
 
-Start Chrome again and leave that terminal alone:
+Start Chrome again and leave that terminal alone. REPO is the directory you cloned:
 
 
-"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222 --user-data-dir="/Users/alexgonzalez/Documents/nba_quant_analysis/data/props/prizepicks/.pw_profile" "https://app.prizepicks.com/"
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222 --user-data-dir="$REPO/data/props/prizepicks/.pw_profile" "https://app.prizepicks.com/"
 Wait until it prints DevTools listening on ws://127.0.0.1:9222/.... Clear any captcha in that Chrome window. Then, in a second terminal, run:
 
 

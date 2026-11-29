@@ -7,7 +7,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PACKAGE_ROOT.parents[1]
+
+
+def _repo_root(start: Path) -> Path:
+    for candidate in (start, *start.parents):
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    raise RuntimeError(f"could not find repo root from {start}")
+
+
+REPO_ROOT = _repo_root(Path(__file__).resolve())
 
 
 def configure_runtime_env() -> None:
@@ -56,7 +65,9 @@ class Paths:
         return self.artifacts / "models"
 
     def pbp_file(self, season: str) -> Path:
-        return self.pbp_dir / f"{PBP_SEASONS[season]}_pbp_cleaned.parquet"
+        if season not in PBP_SEASONS:
+            raise KeyError(f"no cleaned play-by-play season named {season}")
+        return self.pbp_dir / f"s{season[-2:]}_pbp_cleaned.parquet"
 
     def box_file(self, season: str) -> Path:
         return self.box_dir / season / "regular_season" / "player_gamelogs.parquet"

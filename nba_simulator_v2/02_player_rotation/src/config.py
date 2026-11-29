@@ -8,7 +8,16 @@ from pathlib import Path
 import yaml
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[1]
-REPO_ROOT = PACKAGE_ROOT.parents[1]
+
+
+def _repo_root(start: Path) -> Path:
+    for candidate in (start, *start.parents):
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    raise RuntimeError(f"could not find repo root from {start}")
+
+
+REPO_ROOT = _repo_root(Path(__file__).resolve())
 
 REGULATION_PERIODS = 4
 REGULATION_PERIOD_CS = 720 * 100

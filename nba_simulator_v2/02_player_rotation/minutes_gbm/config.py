@@ -6,7 +6,16 @@ from pathlib import Path
 
 PACKAGE_DIR = Path(__file__).resolve().parent
 LAYER_ROOT = PACKAGE_DIR.parent
-REPO_ROOT = LAYER_ROOT.parents[1]
+
+
+def _repo_root(start: Path) -> Path:
+    for candidate in (start, *start.parents):
+        if (candidate / "pyproject.toml").is_file():
+            return candidate
+    raise RuntimeError(f"could not find repo root from {start}")
+
+
+REPO_ROOT = _repo_root(Path(__file__).resolve())
 
 SEED = 20261116
 MODEL_VERSION = "l3-minutes-gbm-v1"
