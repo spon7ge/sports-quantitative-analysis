@@ -1,0 +1,36 @@
+# Declared before any held-out scoring. Do not retune the window on the 2025-26 test season.
+# v2 draws exact and transfer templates together. A one-template draw is kept and is not a minutes interval.
+model_version: l3-rotation-template-v2
+donor_window_games: 20
+# Box minutes are whole seconds (1 s precision). One extra second covers
+# tenth-of-a-second clock stamps at spell boundaries.
+minute_tolerance_seconds: 2.0
+# Diagnostic only: a gap this long with no team-bearing event is reported.
+long_event_gap_seconds: 240
+phase_seconds: 180
+mean_benchmark_window_games: 20
+mean_benchmark_min_appearances: 3
+fallback_starter_minutes: 30.0
+fallback_bench_minutes: 15.0
+pbp_seasons:
+  - "2021-22"
+  - "2022-23"
+  - "2023-24"
+  - "2024-25"
+  - "2025-26"
+  - "2026-27"
+validation_seasons:
+  - "2022-23"
+  - "2023-24"
+  - "2024-25"
+test_seasons:
+  - "2025-26"
+partial_season: "2026-27"
+bootstrap_replicates: 200
+bootstrap_seed: 20261115
+# Event-adapter blowout rule, selected on validation from a declared grid of
+# four (reports/feature_selection.md). Pull the eight most-planned players at
+# the first dead ball after a 20+ point margin with six or fewer minutes left.
+blowout_margin: 20
+blowout_minutes_left: 6
+blowout_core_players: 8
