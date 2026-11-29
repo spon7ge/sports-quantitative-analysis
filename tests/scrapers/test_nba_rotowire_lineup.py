@@ -1,7 +1,7 @@
 """RotoWire lineup props snapshot. Fixture HTML only; no network."""
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -369,6 +369,26 @@ def test_opening_lineup_is_the_first_posting_and_closing_is_confirmed(tmp_path) 
     assert game["away_closing"]["fetched_at"] == "2026-10-27T01:00:00Z"
     assert [player["name"] for player in game["home_opening"]["lineup"]] == ["HomeOpen"]
     assert game["home_closing"] is None
+
+
+def test_write_lineup_closing_files_on_writes_only_the_requested_date(tmp_path) -> None:
+    folder = tmp_path / "in"
+    folder.mkdir()
+    for day in ("2026-10-26", "2026-10-27"):
+        _lineup_snapshot(
+            folder / f"rotowire_nba_{day}_230000.json",
+            f"{day}T23:00:00Z",
+            away=("Close", "confirmed"),
+            home=("Home", "confirmed"),
+        )
+    out = tmp_path / "out"
+    written = write_lineup_closing_files(folder, out, on=date(2026, 10, 27))
+    assert [path.name for path in written] == [
+        "rotowire_nba_lineup_closing_2026-10-27.json"
+    ]
+    assert [path.name for path in out.iterdir()] == [
+        "rotowire_nba_lineup_closing_2026-10-27.json"
+    ]
 
 
 def test_a_side_that_never_confirms_is_left_out(tmp_path) -> None:

@@ -8,11 +8,17 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_squared_error
 
+from minutes_xgb.config import N_BOOT, QUANTILES, SEED
 from minutes_xgb.paths import ensure_repo_on_path
 
 ensure_repo_on_path()
-from models.shared.metrics import interval_coverage, pinball_loss  # noqa: E402
+from models.shared.metrics import (  # noqa: E402
+    interval_coverage,
+    paired_date_bootstrap,
+    pinball_loss,
+)
 from models.shared.minutes_sampler import row_crps  # noqa: E402
+from models.shared.quantile_offsets import row_mean_pinball  # noqa: E402
 
 TAIL_KNOTS = (
     ("lower", 0.05),
@@ -20,6 +26,8 @@ TAIL_KNOTS = (
     ("upper", 0.90),
     ("upper", 0.95),
 )
+
+QUANTILE_COLUMNS = tuple(f"q_{level:.2f}" for level in QUANTILES)
 
 # Alpha is the excluded probability of the central interval.
 WIS_INTERVALS = (
@@ -255,4 +263,195 @@ def interval_stats(y, qmap: Mapping[str, np.ndarray], low: float, high: float) -
         "cov": interval_coverage(y, qmap[low_key], qmap[high_key]),
         "width_mean": float(np.mean(width)),
         "width_median": float(np.median(width)),
+    }
+
+
+def _column_values_match(name: str, left: pd.Series, right: pd.Series) -> bool:
+    if name == "game_date":
+        left_dates = pd.to_datetime(left).astype("datetime64[ns]")
+        right_dates = pd.to_datetime(right).astype("datetime64[ns]")
+        return bool(left_dates.equals(right_dates))
+    return np.array_equal(
+        left.to_numpy(dtype=float),
+        right.to_numpy(dtype=float),
+        equal_nan=True,
+    )
+
+
+def align_holdout_features(reference, source, feature_names) -> pd.DataFrame:
+    """Attach source features to reference player-games without imputing.
+
+    The result keeps the reference row order. ``starting`` and ``min_lag_1``
+    are required alongside ``feature_names``. A missing player-game, or a
+    different ``game_date`` or ``minutes`` value, raises.
+    """
+    requested = list(dict.fromkeys([*feature_names, "starting", "min_lag_1"]))
+    absent = [name for name in requested if name not in source.columns]
+    if absent:
+        raise ValueError(f"missing {', '.join(absent)}")
+    keys = ("game_id", "player_id")
+    checks = ("game_date", "minutes")
+    for label, frame in (("reference", reference), ("source", source)):
+        missing = [name for name in (*keys, *checks) if name not in frame.columns]
+        if missing:
+            raise ValueError(f"{label} missing {', '.join(missing)}")
+    bring = [*keys, *checks]
+    bring.extend(name for name in requested if name not in bring)
+    aligned = reference.merge(
+        source.loc[:, bring],
+        on=list(keys),
+        how="left",
+        validate="one_to_one",
+        indicator=True,
+        suffixes=("", "_source"),
+    )
+    if not bool(aligned["_merge"].eq("both").all()):
+        raise ValueError("missing reference key")
+    for name in checks:
+        if not _column_values_match(name, aligned[name], aligned[f"{name}_source"]):
+            raise ValueError(f"{name} differs")
+    output = reference.copy()
+    for name in requested:
+        if name in keys:
+            continue
+        column = f"{name}_source" if name in reference.columns else name
+        output[name] = aligned[column].to_numpy()
+    return output
+
+
+def _finite_vector(values, name: str, n: int) -> np.ndarray:
+    vector = np.asarray(values, dtype=float).reshape(-1)
+    if vector.shape[0] != n or not np.isfinite(vector).all():
+        raise ValueError(name)
+    return vector
+
+
+def _forecast_columns(
+    preds: Mapping[str, np.ndarray],
+    n: int,
+    label: str,
+) -> dict[str, np.ndarray]:
+    if not isinstance(preds, Mapping):
+        raise ValueError(f"{label} quantiles")
+    missing = [column for column in QUANTILE_COLUMNS if column not in preds]
+    if missing:
+        raise ValueError(f"{label} missing {', '.join(missing)}")
+    return {
+        column: _finite_vector(preds[column], f"{label} {column}", n)
+        for column in QUANTILE_COLUMNS
+    }
+
+
+def _q50_pinball(actual: np.ndarray, preds: Mapping[str, np.ndarray]) -> np.ndarray:
+    """Row q50 pinball from the shared grid pinball helper."""
+    median = np.asarray(preds["q_0.50"], dtype=float).reshape(-1, 1)
+    return row_mean_pinball(actual, median, np.asarray([0.50]))
+
+
+def _slice_metrics(slice_name: str, model_name: str, actual, preds) -> dict:
+    if len(actual) == 0:
+        return {"slice": slice_name, "model": model_name, "n": 0}
+    pinball, coverage = score_predictions(actual, preds, slice_name)
+    point = holdout_point_distribution(model_name, actual, preds)
+    sharpness = interval_sharpness(actual, preds)
+    row = {
+        "slice": slice_name,
+        "model": model_name,
+        "n": int(len(actual)),
+    }
+    for item in pinball.itertuples(index=False):
+        level = int(round(float(item.quantile) * 100))
+        row[f"pinball_q{level:02d}"] = float(item.pinball)
+    row["rmse"] = point["rmse"]
+    row["crps"] = point["crps"]
+    row["wis"] = float(np.mean(wis_values(actual, preds)))
+    covered = {
+        str(item.interval): float(item.coverage)
+        for item in coverage.itertuples(index=False)
+    }
+    row["coverage_80"] = covered["80%"]
+    row["coverage_90"] = covered["90%"]
+    row["coverage_80_gap"] = row["coverage_80"] - 0.80
+    row["coverage_90_gap"] = row["coverage_90"] - 0.90
+    for item in sharpness.itertuples(index=False):
+        band = "80" if item.interval == "80%" else "90"
+        row[f"mean_width_{band}"] = float(item.mean_width)
+        row[f"median_width_{band}"] = float(item.median_width)
+    return row
+
+
+def _bootstrap_table(
+    actual,
+    dates,
+    left,
+    right,
+    n_boot: int,
+    seed: int,
+) -> pd.DataFrame:
+    scores = (
+        ("pinball_q50", _q50_pinball(actual, left), _q50_pinball(actual, right)),
+        ("wis", wis_values(actual, left), wis_values(actual, right)),
+    )
+    rows = []
+    for metric, score_a, score_b in scores:
+        interval = paired_date_bootstrap(
+            score_a,
+            score_b,
+            dates,
+            n_boot=n_boot,
+            seed=seed,
+        )
+        rows.append({"metric": metric, **interval})
+    return pd.DataFrame(rows)
+
+
+def compare_calibrated_forecasts(
+    y,
+    dates,
+    starting,
+    left,
+    right,
+    *,
+    left_name: str = "left",
+    right_name: str = "right",
+    n_boot: int = N_BOOT,
+    seed: int = SEED,
+) -> dict[str, pd.DataFrame]:
+    """Compare two calibrated forecasts on the same player-games.
+
+    Bootstrap differences are the right forecast minus the left forecast.
+    Coverage gaps are each model's coverage minus the 80% or 90% target.
+    """
+    actual = np.asarray(y, dtype=float).reshape(-1)
+    if actual.size == 0 or not np.isfinite(actual).all():
+        raise ValueError("y")
+    n = int(actual.shape[0])
+    date_values = pd.to_datetime(pd.Series(dates).reset_index(drop=True))
+    if len(date_values) != n or bool(date_values.isna().any()):
+        raise ValueError("dates")
+    role = np.asarray(starting).reshape(-1)
+    if role.shape[0] != n:
+        raise ValueError("starting")
+    left_map = _forecast_columns(left, n, "left")
+    right_map = _forecast_columns(right, n, "right")
+    rows = []
+    for slice_name, role_value in (
+        ("Overall", None),
+        ("Starters", 1),
+        ("Bench", 0),
+    ):
+        mask = np.ones(n, dtype=bool) if role_value is None else role == role_value
+        for model_name, preds in ((left_name, left_map), (right_name, right_map)):
+            part = {key: values[mask] for key, values in preds.items()}
+            rows.append(_slice_metrics(slice_name, model_name, actual[mask], part))
+    return {
+        "metrics": pd.DataFrame(rows),
+        "bootstrap": _bootstrap_table(
+            actual,
+            date_values,
+            left_map,
+            right_map,
+            int(n_boot),
+            int(seed),
+        ),
     }

@@ -1,0 +1,861 @@
+"""Clean play-by-play scores, on-court fives, and shot zones for every game."""
+
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from itertools import combinations
+
+import pandas as pd
+
+LANE_HALF_FEET = 8.0
+FREE_THROW_FEET = 13.75
+BASELINE_FEET = 5.25
+RESTRICTED_FEET = 4.0
+CORNER_DEGREES = math.degrees(math.atan2(22.0, math.sqrt(23.75**2 - 22.0**2)))
+CENTER_DEGREES = math.degrees(math.atan2(LANE_HALF_FEET, FREE_THROW_FEET))
+_SUB_PATTERN = re.compile(r"^SUB:\s*(.+?)\s+FOR\s+(.+?)\s*$", re.I)
+_CLOCK = re.compile(r"^PT(?:(\d+)M)?(\d+(?:\.\d+)?)S$")
+# GameRotation measures tenths of a second from the opening tip.
+_REGULATION_TENTHS = 12 * 60 * 10
+_OVERTIME_TENTHS = 5 * 60 * 10
+_ROTATION_COLUMNS = (
+    "GAME_ID",
+    "TEAM_ID",
+    "PERSON_ID",
+    "IN_TIME_REAL",
+    "OUT_TIME_REAL",
+)
+_ACTOR_NAME = re.compile(
+    r"^(?:MISS\s+)?(.+?)(?=\s+(?:REBOUND|STEAL|BLOCK|Free Throw|Violation|Turnover|"
+    r"S\.FOUL|P\.FOUL|L\.B\.FOUL|T\.FOUL|OFF\.Foul|Offensive Foul|"
+    r"Bad Pass|Lost Ball|Out of Bounds|Traveling|\d))",
+    re.I,
+)
+_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
+_OFF_COURT_FOULS = {
+    "technical",
+    "double technical",
+    "delay technical",
+    "hanging technical",
+}
+# A sub sitting between free throws is only a few action numbers ahead of the
+# next play. A gap this large means the row was stamped on an earlier dead ball.
+_SUB_NUMBER_GAP = 40
+
+
+class _LineupGap(ValueError):
+    """No five can replay this period in the current row order."""
+_OWN = [f"player_{number}" for number in range(1, 6)]
+_OPP = [f"opp_player_{number}" for number in range(1, 6)]
+_LINEUP_COLUMNS = [*_OWN, *_OPP]
+_PBP_COLUMNS = (
+    "gameId",
+    "actionId",
+    "period",
+    "teamTricode",
+    "personId",
+    "actionType",
+    "description",
+    "scoreHome",
+    "scoreAway",
+    "xLegacy",
+    "yLegacy",
+    "shotDistance",
+    "shotValue",
+)
+_BOX_COLUMNS = (
+    "game_id",
+    "team_abbreviation",
+    "player_id",
+    "player_name",
+    "start_position",
+)
+
+
+def clean_pbp(pbp: pd.DataFrame, boxscore: pd.DataFrame) -> pd.DataFrame:
+    """Return a copy of ``pbp`` with scores, lineups, and shot zones filled.
+
+    Scores carry forward inside each game. ``player_1`` through ``player_5``
+    are the five for ``teamTricode``, and ``opp_player_1`` through
+    ``opp_player_5`` are the other five. Field goals also get ``shotArea`` and
+    ``shotDetails``.
+    """
+
+    _require_columns(pbp, _PBP_COLUMNS, "play-by-play")
+    _require_columns(boxscore, _BOX_COLUMNS, "box score")
+    frame = _fill_scores(pbp)
+    box = _prepare_box(boxscore)
+    missing = sorted(set(frame["gameId"]) - set(box["game_id"]))
+    if missing:
+        raise ValueError(f"box score is missing games: {missing[:5]}")
+
+    lineups = pd.DataFrame(index=frame.index, columns=_LINEUP_COLUMNS, dtype="string")
+    for game_id, index in frame.groupby("gameId", sort=False).groups.items():
+        game = frame.loc[index].sort_values("actionId", kind="stable")
+        filled = _game_lineups(str(game_id), game, box[box["game_id"].eq(game_id)])
+        lineups.loc[filled.index, _LINEUP_COLUMNS] = filled
+    frame[_LINEUP_COLUMNS] = lineups
+    _add_shot_columns(frame)
+    return frame
+
+
+def _require_columns(frame: pd.DataFrame, columns: tuple[str, ...], label: str) -> None:
+    missing = [column for column in columns if column not in frame.columns]
+    if missing:
+        raise ValueError(f"{label} is missing {missing}")
+
+
+def restore_blank_substitutions(
+    pbp: pd.DataFrame,
+    boxscore: pd.DataFrame,
+    rotation: pd.DataFrame,
+) -> pd.DataFrame:
+    """Fill substitution rows whose description is blank.
+
+    PlayByPlayV3 sometimes returns a single space for every substitution in a
+    game. ``personId`` on those rows is the player leaving, matching
+    GameRotation ``OUT_TIME_REAL``. The players who enter are the rotation
+    rows with the same ``IN_TIME_REAL``. Pairing inside one timestamp follows
+    row order and player id; the five after the group is the rotation set.
+    """
+
+    if pbp.empty or "actionType" not in pbp.columns or "description" not in pbp.columns:
+        return pbp
+    blank = pbp["actionType"].astype(str).str.lower().eq("substitution") & pbp["description"].map(
+        _blank_text
+    )
+    if not blank.any():
+        return pbp
+
+    _require_columns(
+        pbp,
+        ("gameId", "period", "clock", "personId", "teamTricode", "description"),
+        "play-by-play",
+    )
+    _require_columns(rotation, _ROTATION_COLUMNS, "rotation")
+    _require_columns(boxscore, ("game_id", "player_id", "player_name"), "box score")
+    names = {
+        (_same_game_id(game_id), int(player_id)): str(player_name)
+        for game_id, player_id, player_name in zip(
+            boxscore["game_id"],
+            boxscore["player_id"],
+            boxscore["player_name"],
+            strict=True,
+        )
+        if pd.notna(player_id)
+    }
+    stints = _rotation_stints(rotation)
+    frame = pbp.copy()
+    groups: dict[tuple[str, str, int], list] = {}
+    for index in frame.index[blank]:
+        row = frame.loc[index]
+        game_id = _same_game_id(row.gameId)
+        elapsed = _elapsed_tenths(game_id, row.period, row.clock)
+        team = "" if pd.isna(row.teamTricode) else str(row.teamTricode).strip()
+        groups.setdefault((game_id, team, elapsed), []).append(index)
+
+    for (game_id, team, elapsed), indexes in groups.items():
+        indexes.sort(key=lambda index: (_row_order(frame, index), index))
+        outgoing: list[int] = []
+        team_ids: set[int] = set()
+        for index in indexes:
+            person = int(frame.at[index, "personId"])
+            clock = frame.at[index, "clock"]
+            exits = stints[
+                stints["_game"].eq(game_id)
+                & stints["_person"].eq(person)
+                & stints["_out"].eq(elapsed)
+            ]
+            if len(exits) == 0:
+                raise ValueError(
+                    f"{game_id} substitution for player {person} at {clock} has no rotation exit"
+                )
+            if len(exits) != 1:
+                raise ValueError(
+                    f"{game_id} substitution for player {person} at {clock} "
+                    f"matched {len(exits)} rotation exits"
+                )
+            outgoing.append(person)
+            team_ids.add(int(exits.iloc[0]["_team"]))
+        if len(set(outgoing)) != len(outgoing):
+            raise ValueError(f"{game_id} {team} repeats a player leaving at {elapsed}")
+        if len(team_ids) != 1:
+            raise ValueError(f"{game_id} {team} blank substitutions at {elapsed} span two teams")
+        team_id = next(iter(team_ids))
+        entrants = stints[
+            stints["_game"].eq(game_id) & stints["_team"].eq(team_id) & stints["_in"].eq(elapsed)
+        ]
+        incoming = sorted(set(entrants["_person"].tolist()))
+        if len(incoming) != len(outgoing) or set(incoming) & set(outgoing):
+            raise ValueError(
+                f"{game_id} {team} at elapsed {elapsed}: "
+                f"{len(outgoing)} blank substitutions but {len(incoming)} players enter"
+            )
+        for index, person, incoming_id in zip(indexes, outgoing, incoming, strict=True):
+            try:
+                incoming_name = names[(game_id, incoming_id)]
+                outgoing_name = names[(game_id, person)]
+            except KeyError as error:
+                missing = error.args[0][1]
+                raise ValueError(
+                    f"{game_id} rotation player {missing} is not on the box score"
+                ) from error
+            frame.at[index, "description"] = f"SUB: {incoming_name} FOR {outgoing_name}"
+    return frame
+
+
+def _blank_text(value) -> bool:
+    if pd.isna(value):
+        return True
+    return not str(value).strip()
+
+
+def _same_game_id(value) -> str:
+    text = str(value).strip()
+    if text.endswith(".0"):
+        text = text[:-2]
+    if text.isdigit():
+        return text.zfill(10)
+    return text
+
+
+def _tenths(value) -> int:
+    return int(round(float(value)))
+
+
+def _elapsed_tenths(game_id: str, period, clock) -> int:
+    match = _CLOCK.fullmatch(str(clock).strip())
+    if match is None:
+        raise ValueError(f"{game_id} substitution clock {clock!r} is not a period time")
+    minutes = int(match.group(1) or 0)
+    seconds = float(match.group(2))
+    remaining = int(round(minutes * 600 + seconds * 10))
+    period_number = int(period)
+    if period_number < 1:
+        raise ValueError(f"{game_id} substitution period {period!r} is not positive")
+    length = _REGULATION_TENTHS if period_number <= 4 else _OVERTIME_TENTHS
+    if remaining > length:
+        raise ValueError(f"{game_id} substitution clock {clock!r} exceeds period {period_number}")
+    offset = 0
+    for earlier in range(1, period_number):
+        offset += _REGULATION_TENTHS if earlier <= 4 else _OVERTIME_TENTHS
+    return offset + (length - remaining)
+
+
+def _rotation_stints(rotation: pd.DataFrame) -> pd.DataFrame:
+    stints = rotation.loc[:, list(_ROTATION_COLUMNS)].copy()
+    stints["_game"] = stints["GAME_ID"].map(_same_game_id)
+    stints["_person"] = pd.to_numeric(stints["PERSON_ID"], errors="raise").astype(int)
+    stints["_team"] = pd.to_numeric(stints["TEAM_ID"], errors="raise").astype(int)
+    stints["_in"] = stints["IN_TIME_REAL"].map(_tenths)
+    stints["_out"] = stints["OUT_TIME_REAL"].map(_tenths)
+    return stints
+
+
+def _row_order(frame: pd.DataFrame, index) -> int:
+    if "actionId" not in frame.columns or pd.isna(frame.at[index, "actionId"]):
+        return 0
+    return int(frame.at[index, "actionId"])
+
+
+def _fill_scores(pbp: pd.DataFrame) -> pd.DataFrame:
+    frame = pbp.copy()
+    frame["gameId"] = frame["gameId"].astype(str)
+    ordered = frame.sort_values(["gameId", "actionId"], kind="stable")
+    for column in ("scoreHome", "scoreAway"):
+        numeric = pd.to_numeric(ordered[column], errors="coerce")
+        ordered[column] = numeric.groupby(ordered["gameId"], sort=False).ffill()
+    ordered[["scoreHome", "scoreAway"]] = ordered[["scoreHome", "scoreAway"]].astype("Int64")
+    return ordered.loc[frame.index]
+
+
+def _prepare_box(boxscore: pd.DataFrame) -> pd.DataFrame:
+    box = boxscore.copy()
+    box["game_id"] = box["game_id"].astype(str)
+    position = box["start_position"].fillna("").astype(str).str.strip()
+    box["starting"] = position.ne("").astype(int)
+    box["player_id"] = pd.to_numeric(box["player_id"], errors="raise").astype(int)
+    return box
+
+
+def _fold(name: object) -> str:
+    text = unicodedata.normalize("NFKD", str(name))
+    text = "".join(character for character in text if not unicodedata.combining(character))
+    return re.sub(r"[^a-z0-9]+", " ", text.lower()).strip()
+
+
+def _name_parts(folded: str) -> list[str]:
+    return [part for part in folded.split() if part not in _SUFFIXES]
+
+
+def _surname(name: str) -> str:
+    words = re.sub(r"[.]", "", str(name)).split()
+    while words and _fold(words[-1]) in _SUFFIXES:
+        words.pop()
+    return words[-1] if words else ""
+
+
+def _collapse(text: str) -> str:
+    for source, target in (("ae", "a"), ("oe", "o"), ("ue", "u")):
+        text = text.replace(source, target)
+    return text
+
+
+def _same_name(left: str, right: str) -> bool:
+    return left == right or _collapse(left) == _collapse(right)
+
+
+def _last_name_hits(key: str, names: set[str]) -> list[str]:
+    parts = _name_parts(key)
+    if not parts:
+        return []
+    token_surname = " ".join(parts)
+    hits = []
+    for name in names:
+        surname = _surname(name)
+        folded = _fold(surname)
+        if _same_name(token_surname, folded):
+            hits.append(name)
+            continue
+        last = folded.split()[-1] if folded else ""
+        if len(parts) == 1 and "-" not in surname and _same_name(parts[-1], last):
+            hits.append(name)
+    return hits
+
+
+def _exact_name(name: str, key: str) -> bool:
+    folded = _fold(name)
+    if folded == key:
+        return True
+    if not folded.endswith(" " + key):
+        return False
+    surname = _surname(name)
+    token_surname = " ".join(_name_parts(key))
+    return "-" not in surname or token_surname == _fold(surname)
+
+
+def _resolve(token: str, names: set[str], first_names: dict[str, str] | None = None) -> str:
+    key = _fold(token)
+    exact = [name for name in names if _exact_name(name, key)]
+    if len(exact) == 1:
+        return exact[0]
+    parts = key.split()
+    pool = exact or list(names)
+    if len(parts) >= 2:
+        first = parts[0]
+        last = " ".join(parts[1:])
+        hits = []
+        for name in pool:
+            folded = _fold(name)
+            name_parts = folded.split()
+            if not name_parts:
+                continue
+            given = name_parts[0]
+            if (folded.endswith(" " + last) or " ".join(name_parts[1:]) == last) and (
+                given.startswith(first) and len(first) < len(given)
+            ):
+                hits.append(name)
+        if len(hits) == 1:
+            return hits[0]
+        if len(hits) > 1:
+            raise ValueError(f"substitution name {token!r} matched {sorted(hits)}")
+    if len(exact) > 1:
+        raise ValueError(f"substitution name {token!r} matched {sorted(exact)}")
+    hits = _last_name_hits(key, names)
+    if len(hits) == 1:
+        return hits[0]
+    if not hits and first_names and len(_name_parts(key)) == 1:
+        given = _name_parts(key)[0]
+        hits = [
+            player
+            for player, first in first_names.items()
+            if player in names and _fold(first) == given
+        ]
+        if len(hits) == 1:
+            return hits[0]
+    raise ValueError(f"substitution name {token!r} matched {sorted(hits)}")
+
+
+def _game_lineups(game_id: str, game: pd.DataFrame, box: pd.DataFrame) -> pd.DataFrame:
+    try:
+        return _assign_lineups(game_id, game, box, lookahead=False)
+    except _LineupGap:
+        # The feed left a sub on the wrong dead ball, or credited a player one
+        # row before the sub that brings him in. Replay with those rows repaired.
+        return _assign_lineups(game_id, _delay_far_subs(game), box, lookahead=True)
+
+
+def _assign_lineups(game_id: str, game: pd.DataFrame, box: pd.DataFrame, lookahead: bool) -> pd.DataFrame:
+    roster = {
+        team: set(names)
+        for team, names in box.groupby("team_abbreviation")["player_name"]
+    }
+    id_to_name = dict(zip(box["player_id"], box["player_name"], strict=True))
+    first_names = _first_names(box)
+    aliases = _feed_aliases(game, id_to_name)
+    events = _period_events(game_id, game, roster, id_to_name, first_names, aliases)
+    openings = _openings(game_id, events, roster, lookahead)
+    on_court = _initial_lineups(game_id, box, openings)
+
+    records = []
+    indexes = []
+    applied: dict = {}
+    current_period = None
+    rows = list(game.itertuples())
+    for position, row in enumerate(rows):
+        if row.period != current_period:
+            current_period = row.period
+            for team in on_court:
+                key = (current_period, team)
+                if key not in openings:
+                    raise ValueError(f"{game_id} period {current_period} {team} has no events")
+                on_court[team] = _place(on_court[team], openings[key])
+        team = "" if pd.isna(row.teamTricode) else str(row.teamTricode).strip()
+        if team in on_court and str(row.actionType).lower() == "substitution":
+            incoming, outgoing = _substitution(
+                game_id, row, roster, id_to_name, first_names, aliases
+            )
+            if not _repeat_sub(applied, team, incoming, outgoing, row):
+                slots = on_court[team]
+                # The player coming in is already on the floor and the player
+                # going out is already off, so this row does not change the five.
+                if lookahead and outgoing not in slots and incoming in slots:
+                    pass
+                elif outgoing not in slots or incoming in slots:
+                    raise ValueError(f"{game_id} {team} {row.description!r} does not match {slots}")
+                else:
+                    on_court[team] = [incoming if player == outgoing else player for player in slots]
+        elif lookahead and team in on_court and _on_court(row):
+            name = id_to_name.get(_person_id(row.personId))
+            slots = on_court[team]
+            if name and name not in slots:
+                pulled = _next_entry(
+                    rows,
+                    position,
+                    team,
+                    name,
+                    slots,
+                    applied,
+                    game_id,
+                    roster,
+                    id_to_name,
+                    first_names,
+                    aliases,
+                )
+                if pulled is not None:
+                    later, incoming, outgoing = pulled
+                    _repeat_sub(applied, team, incoming, outgoing, later)
+                    on_court[team] = [incoming if player == outgoing else player for player in slots]
+        if team in on_court:
+            other = next(name for name in on_court if name != team)
+            records.append(on_court[team] + on_court[other])
+        else:
+            records.append([pd.NA] * 10)
+        indexes.append(row.Index)
+    return pd.DataFrame(records, index=indexes, columns=_LINEUP_COLUMNS).astype("string")
+
+
+def _delay_far_subs(game: pd.DataFrame) -> pd.DataFrame:
+    """Move a substitution forward when its action number belongs later in the period."""
+
+    if "actionNumber" not in game.columns:
+        return game
+    rows = list(game.itertuples())
+    is_sub = [str(row.actionType).lower() == "substitution" for row in rows]
+    next_number: list[int | None] = [None] * len(rows)
+    upcoming = None
+    upcoming_period = None
+    for index in range(len(rows) - 1, -1, -1):
+        row = rows[index]
+        if upcoming_period == row.period:
+            next_number[index] = upcoming
+        if not is_sub[index] and pd.notna(row.actionNumber):
+            upcoming = int(row.actionNumber)
+            upcoming_period = row.period
+    keep = []
+    moved = []
+    for index, row in enumerate(rows):
+        upcoming = next_number[index]
+        if (
+            is_sub[index]
+            and upcoming is not None
+            and pd.notna(row.actionNumber)
+            and int(row.actionNumber) - upcoming >= _SUB_NUMBER_GAP
+        ):
+            moved.append(row)
+        else:
+            keep.append(row)
+    for sub in sorted(moved, key=lambda row: (row.period, int(row.actionNumber), row.actionId)):
+        for index, row in enumerate(keep):
+            if (
+                row.actionId > sub.actionId
+                and row.period == sub.period
+                and pd.notna(row.actionNumber)
+                and int(row.actionNumber) > int(sub.actionNumber)
+            ):
+                keep.insert(index, sub)
+                break
+        else:
+            # The action number is past the rest of the period, so the clock
+            # position is the one the feed gave this row.
+            for index, row in enumerate(keep):
+                if row.actionId > sub.actionId:
+                    keep.insert(index, sub)
+                    break
+            else:
+                keep.append(sub)
+    return game.loc[[row.Index for row in keep]]
+
+
+def _next_entry(rows, position, team, name, slots, applied, game_id, roster, id_to_name, first_names, aliases):
+    """Return the next sub that brings ``name`` in, when no teammate acts before it."""
+
+    period = rows[position].period
+    for later in rows[position + 1 :]:
+        if later.period != period:
+            return None
+        later_team = "" if pd.isna(later.teamTricode) else str(later.teamTricode).strip()
+        if later_team != team:
+            continue
+        if str(later.actionType).lower() == "substitution":
+            incoming, outgoing = _substitution(
+                game_id, later, roster, id_to_name, first_names, aliases
+            )
+            if _same_sub(applied, team, incoming, outgoing, later):
+                continue
+            if incoming == name and outgoing in slots and incoming not in slots:
+                return later, incoming, outgoing
+            return None
+        if _on_court(later) and _person_id(later.personId) in id_to_name:
+            return None
+    return None
+
+
+def _period_events(game_id, game, roster, id_to_name, first_names, aliases) -> dict:
+    events: dict = {}
+    applied: dict = {}
+    for row in game.itertuples(index=False):
+        team = "" if pd.isna(row.teamTricode) else str(row.teamTricode).strip()
+        if team not in roster:
+            continue
+        events.setdefault(row.period, {}).setdefault(team, [])
+        if str(row.actionType).lower() == "substitution":
+            incoming, outgoing = _substitution(
+                game_id, row, roster, id_to_name, first_names, aliases
+            )
+            if _repeat_sub(applied, team, incoming, outgoing, row):
+                continue
+            events[row.period][team].append(("sub", incoming, outgoing))
+        elif _on_court(row):
+            person = _person_id(row.personId)
+            if person in id_to_name:
+                events[row.period][team].append(("act", id_to_name[person]))
+    return events
+
+
+def _sub_key(incoming: str, outgoing: str, row) -> tuple:
+    clock = getattr(row, "clock", None)
+    clock = "" if clock is None or pd.isna(clock) else str(clock)
+    return (getattr(row, "period", None), incoming, outgoing, clock)
+
+
+def _same_sub(applied: dict, team: str, incoming: str, outgoing: str, row) -> bool:
+    return applied.get(team) == _sub_key(incoming, outgoing, row)
+
+
+def _repeat_sub(applied: dict, team: str, incoming: str, outgoing: str, row) -> bool:
+    if _same_sub(applied, team, incoming, outgoing, row):
+        return True
+    applied[team] = _sub_key(incoming, outgoing, row)
+    return False
+
+
+def _on_court(row) -> bool:
+    action = str(row.actionType).lower().strip()
+    subtype = str(getattr(row, "subType", "")).lower().strip()
+    if action in {"substitution", "ejection"}:
+        return False
+    # Technicals and flopping calls are often entered after the player has sat,
+    # including at the start of the next period. They do not place him on the floor.
+    if action == "foul" and (
+        subtype in _OFF_COURT_FOULS
+        or "technical" in subtype
+        or "flop" in subtype
+        or subtype == "bench"
+    ):
+        return False
+    # The foul row already places this player on the floor. The matching
+    # turnover is the same whistle and can be logged after he has sat down.
+    return not (action == "turnover" and "offensive foul" in subtype)
+
+
+def _initial_lineups(game_id: str, box: pd.DataFrame, openings: dict) -> dict[str, list[str]]:
+    starters = box.loc[
+        box["starting"].eq(1),
+        ["team_abbreviation", "player_name", "start_position"],
+    ].copy()
+    if starters.empty:
+        first_period = min(period for period, _team in openings)
+        teams = {team for period, team in openings if period == first_period}
+        if len(teams) != 2:
+            raise ValueError(f"{game_id} needs two teams in period {first_period}")
+        return {team: sorted(openings[(first_period, team)]) for team in sorted(teams)}
+    starters["_ord"] = starters["start_position"].str.strip().map({"G": 0, "F": 1, "C": 2})
+    counts = starters.groupby("team_abbreviation").size()
+    if starters["_ord"].isna().any() or len(counts) != 2 or set(counts) != {5}:
+        raise ValueError(f"{game_id} needs two teams with five G, F, and C starters")
+    starters = starters.sort_values(["team_abbreviation", "_ord", "player_name"])
+    return {
+        team: names["player_name"].tolist()
+        for team, names in starters.groupby("team_abbreviation", sort=True)
+    }
+
+
+def _first_names(box: pd.DataFrame) -> dict[str, str]:
+    if "first_name" not in box.columns:
+        return {}
+    names = {}
+    for player, first in zip(box["player_name"], box["first_name"], strict=True):
+        if pd.notna(first) and str(first).strip():
+            names[player] = str(first)
+    return names
+
+
+def _feed_aliases(game: pd.DataFrame, id_to_name: dict[int, str]) -> dict[str, set[str]]:
+    aliases: dict[str, set[str]] = {}
+    for row in game.itertuples(index=False):
+        roster_name = id_to_name.get(_person_id(getattr(row, "personId", None)))
+        if roster_name is None:
+            continue
+        for alias in _actor_aliases(row):
+            aliases.setdefault(_fold(alias), set()).add(roster_name)
+    return aliases
+
+
+def _actor_aliases(row) -> list[str]:
+    description = str(getattr(row, "description", "") or "").strip()
+    if str(getattr(row, "actionType", "")).lower() == "substitution":
+        match = _SUB_PATTERN.match(description)
+        return [match.group(2).strip()] if match else []
+    match = _ACTOR_NAME.match(description)
+    return [match.group(1).strip()] if match else []
+
+
+def _alias_on_team(token: str, names: set[str], aliases: dict[str, set[str]] | None) -> str | None:
+    if not aliases:
+        return None
+    hits = [name for name in aliases.get(_fold(token), ()) if name in names]
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
+def _substitution(game_id, row, roster, id_to_name, first_names=None, aliases=None) -> tuple[str, str]:
+    team = str(row.teamTricode).strip()
+    match = _SUB_PATTERN.match(str(row.description).strip())
+    if match is None:
+        raise ValueError(f"{game_id} unrecognized substitution: {row.description!r}")
+    try:
+        incoming = _resolve(match.group(1), roster[team], first_names)
+    except ValueError as error:
+        incoming = _alias_on_team(match.group(1), roster[team], aliases)
+        if incoming is None:
+            raise ValueError(f"{game_id} {team} {error}") from error
+    person = _person_id(row.personId)
+    if person not in id_to_name:
+        raise ValueError(f"{game_id} substitution player {person} is not on the roster")
+    return incoming, id_to_name[person]
+
+
+def _person_id(value) -> int:
+    if pd.isna(value):
+        return 0
+    return int(value)
+
+
+def _openings(game_id: str, events: dict, roster: dict[str, set[str]], lookahead: bool) -> dict:
+    openings = {}
+    closing: dict[str, set[str]] = {}
+    for period in sorted(events):
+        for team, period_events in events[period].items():
+            opening = _opening_lineup(
+                game_id,
+                period,
+                team,
+                period_events,
+                roster[team],
+                closing.get(team),
+                lookahead,
+            )
+            openings[(period, team)] = opening
+            closing[team] = _closing(opening, period_events)
+    return openings
+
+
+def _opening_lineup(game_id, period, team, events, names: set[str], previous, lookahead: bool) -> set[str]:
+    must: list[str] = []
+    for event in events:
+        if event[0] != "act":
+            break
+        if event[1] not in must:
+            must.append(event[1])
+    if len(must) > 5:
+        raise _LineupGap(f"{game_id} period {period} {team} has more than five players before a substitution")
+    pool = [name for name in sorted(names) if name not in must]
+    found: list[set[str]] = []
+    for extra in combinations(pool, 5 - len(must)):
+        lineup = set(must)
+        lineup.update(extra)
+        if _fits(lineup, events, lookahead):
+            found.append(lineup)
+    if not found:
+        raise _LineupGap(f"{game_id} period {period} {team}: expected one opening lineup, found 0")
+    if len(found) == 1:
+        return found[0]
+    if previous:
+        found.sort(key=lambda lineup: (-len(lineup & previous), tuple(sorted(lineup))))
+        return found[0]
+    raise ValueError(f"{game_id} period {period} {team}: expected one opening lineup, found {len(found)}")
+
+
+def _closing(opening: set[str], events) -> set[str]:
+    current = set(opening)
+    for event in events:
+        if event[0] != "sub":
+            continue
+        current.discard(event[2])
+        current.add(event[1])
+    return current
+
+
+def _fits(lineup: set[str], events, lookahead: bool = False) -> bool:
+    current = set(lineup)
+    pulled: set[int] = set()
+    for index, event in enumerate(events):
+        if index in pulled:
+            continue
+        if event[0] == "act":
+            if event[1] not in current:
+                if not lookahead or not _pull_entry(events, index, current, pulled):
+                    return False
+        else:
+            incoming, outgoing = event[1], event[2]
+            if lookahead and outgoing not in current and incoming in current:
+                continue
+            if outgoing not in current or incoming in current:
+                return False
+            current.discard(outgoing)
+            current.add(incoming)
+    return True
+
+
+def _pull_entry(events, index: int, current: set[str], pulled: set[int]) -> bool:
+    actor = events[index][1]
+    for later in range(index + 1, len(events)):
+        if later in pulled:
+            continue
+        kind = events[later][0]
+        if kind == "act":
+            return False
+        incoming, outgoing = events[later][1], events[later][2]
+        if incoming == actor and outgoing in current and incoming not in current:
+            current.discard(outgoing)
+            current.add(incoming)
+            pulled.add(later)
+            return True
+        return False
+    return False
+
+
+def _place(previous: list[str], opening: set[str]) -> list[str]:
+    slots = [name if name in opening else None for name in previous]
+    newcomers = sorted(opening - set(previous))
+    fill = iter(newcomers)
+    return [name if name is not None else next(fill) for name in slots]
+
+
+def _shot_distance_feet(distance, x_legacy, y_legacy) -> float:
+    if pd.notna(distance) and float(distance) > 0:
+        return float(distance)
+    return math.hypot(float(x_legacy), float(y_legacy)) / 10
+
+
+def _shot_side(x_feet: float, y_feet: float) -> str:
+    angle = abs(math.degrees(math.atan2(x_feet, y_feet)))
+    if angle >= CORNER_DEGREES:
+        return "left" if x_feet < 0 else "right"
+    if angle <= CENTER_DEGREES:
+        return "center"
+    return "left wing" if x_feet < 0 else "right wing"
+
+
+def _shot_area(distance, x_legacy, y_legacy, shot_value) -> str:
+    x_feet = float(x_legacy) / 10
+    y_feet = float(y_legacy) / 10
+    feet = _shot_distance_feet(distance, x_legacy, y_legacy)
+    three = int(shot_value) == 3
+    if feet <= RESTRICTED_FEET:
+        return "Restricted Area"
+    if (
+        not three
+        and abs(x_feet) <= LANE_HALF_FEET
+        and -BASELINE_FEET <= y_feet <= FREE_THROW_FEET
+    ):
+        return "Paint(Non-RA)"
+    side = _shot_side(x_feet, y_feet)
+    if three:
+        return {
+            "left": "left corner 3",
+            "right": "right corner 3",
+            "center": "center 3",
+            "left wing": "left wing 3",
+            "right wing": "right wing 3",
+        }[side]
+    return {
+        "left": "mid-range left",
+        "right": "mid-range right",
+        "center": "mid-range center",
+        "left wing": "left wing mid-range",
+        "right wing": "right wing mid-range",
+    }[side]
+
+
+def _shot_detail(distance, x_legacy, y_legacy, shot_value) -> str:
+    feet = _shot_distance_feet(distance, x_legacy, y_legacy)
+    if feet <= 8:
+        return "0-8 center"
+    if feet <= 16:
+        band = "8-16"
+    elif feet < 24:
+        band = "16-24"
+    else:
+        band = "24+"
+    x_feet = float(x_legacy) / 10
+    y_feet = float(y_legacy) / 10
+    angle = abs(math.degrees(math.atan2(x_feet, y_feet)))
+    if angle >= CORNER_DEGREES and int(shot_value) == 3:
+        side = "left corner" if x_feet < 0 else "right corner"
+    elif angle <= CENTER_DEGREES:
+        side = "center"
+    else:
+        side = "left" if x_feet < 0 else "right"
+    return f"{band} {side}"
+
+
+def _add_shot_columns(frame: pd.DataFrame) -> None:
+    shots = frame["actionType"].isin(["Made Shot", "Missed Shot"])
+    frame["shotArea"] = pd.Series(pd.NA, index=frame.index, dtype="string")
+    frame["shotDetails"] = pd.Series(pd.NA, index=frame.index, dtype="string")
+    if not shots.any():
+        return
+    chosen = frame.loc[shots, ["shotDistance", "xLegacy", "yLegacy", "shotValue"]]
+    frame.loc[shots, "shotArea"] = [
+        _shot_area(distance, x_coord, y_coord, value)
+        for distance, x_coord, y_coord, value in chosen.itertuples(index=False)
+    ]
+    frame.loc[shots, "shotDetails"] = [
+        _shot_detail(distance, x_coord, y_coord, value)
+        for distance, x_coord, y_coord, value in chosen.itertuples(index=False)
+    ]

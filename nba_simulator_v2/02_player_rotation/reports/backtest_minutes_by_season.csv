@@ -1,0 +1,5 @@
+window,season,player_games,team_games,mae_template_mean,bias_template_mean,mae_template_median,bias_template_median,mae_recent_schedule,bias_recent_schedule,mae_mean_benchmark,bias_mean_benchmark,coverage_50,width_50,coverage_80,width_80,coverage_90,width_90,mean_p_zero_for_participants
+test,2025-26,24250,2230,5.0067,-0.0002,5.1824,0.0823,5.9325,-0.0002,5.1202,-0.0790,0.3365,5.6514,0.4941,9.3826,0.5317,10.9021,0.0896
+validation,2022-23,24125,2288,5.0141,-0.0002,5.1778,0.0841,5.8579,-0.0002,5.2679,-0.0914,0.3385,5.6032,0.4865,9.2198,0.5226,10.7005,0.0863
+validation,2023-24,24369,2265,4.9653,-0.0002,5.1198,0.0485,5.8845,-0.0002,5.2020,-0.0960,0.3291,5.4380,0.4738,9.0060,0.5055,10.2878,0.1027
+validation,2024-25,24077,2247,4.9631,-0.0010,5.1169,0.0840,5.8114,-0.0010,5.1938,-0.1857,0.3423,5.6518,0.4990,9.4667,0.5347,10.9877,0.0954

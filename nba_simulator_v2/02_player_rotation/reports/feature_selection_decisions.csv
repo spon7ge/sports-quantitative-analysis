@@ -1,0 +1,7 @@
+family,best_variant,validation_mae_diff,validation_q05,validation_q95,validation_starters_mae_diff,validation_starters_q05,validation_starters_q95,validation_coverage80_drop,confirmation_mae_diff,test_seen_mae_diff,keep
+blowout,blowout_20_6_8,-0.3202,-0.3399,-0.3001,-0.3474,-0.3698,-0.3255,0.0077,-0.3958,-0.3385,True
+cap,cap_36,0.0012,-0.0003,0.0027,-0.0013,-0.0044,0.0018,0.0028,0.0013,0.0019,False
+combined,fouls_mandatory+blowout_20_6_8,-0.3375,-0.3574,-0.3171,-0.3816,-0.4050,-0.3559,0.0066,-0.4100,-0.3587,True
+fouls,fouls_mandatory,-0.0166,-0.0197,-0.0131,-0.0324,-0.0390,-0.0239,-0.0011,-0.0170,-0.0214,True
+margin,margin_8,0.0233,0.0177,0.0287,0.0186,0.0118,0.0243,0.0099,0.0286,0.0375,False
+rest,rest_0.5,0.0079,0.0047,0.0108,0.0095,0.0059,0.0129,0.0043,-0.0134,-0.0001,False

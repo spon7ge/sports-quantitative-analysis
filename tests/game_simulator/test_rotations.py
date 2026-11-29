@@ -14,6 +14,7 @@ from game_rotations import (
     CONDITIONAL,
     RotationSimulator,
     allocate_rotation,
+    attach_opponent_foul_draw,
     build_rotation_segments,
     constrain,
     draw_minutes,
@@ -116,6 +117,27 @@ class _ScriptMinutes:
         loss = np.clip(-margin, 0, None)
         base = np.where(starter == 1.0, 36.0, 12.0)
         return base - starter * 0.5 * loss
+
+
+def test_attach_opponent_foul_draw_accepts_nullable_player_ids():
+    logs = pd.DataFrame(_game("g1", "2024-01-01", 10.0) + _game("g2", "2024-01-03", 30.0))
+    logs["player_id"] = logs["player_id"].astype("Int64")
+    logs["fta"] = 20.0
+    logs["team_poss"] = 100.0
+    trained = training_minutes(logs)
+
+    joined = attach_opponent_foul_draw(
+        logs.loc[:, ["game_id", "player_id", "team_id", "min"]],
+        trained,
+    )
+
+    assert logs["player_id"].dtype.name == "Int64"
+    assert len(joined) == len(logs)
+    rate = joined.loc[
+        joined["game_id"].eq("g2") & joined["player_id"].astype(str).eq("1"),
+        "opp_foul_draw_10",
+    ]
+    assert rate.iloc[0] == pytest.approx(0.2)
 
 
 def test_training_minutes_shift_excludes_the_game_being_scored():

@@ -1,0 +1,5 @@
+window,overtime_game,player_games,team_games,mae_template_mean,bias_template_mean,mae_template_median,bias_template_median,mae_recent_schedule,bias_recent_schedule,mae_mean_benchmark,bias_mean_benchmark,coverage_50,width_50,coverage_80,width_80,coverage_90,width_90,mean_p_zero_for_participants
+test,False,23334,2139,4.9785,-0.0002,5.1592,0.0794,5.8930,-0.0002,5.0412,0.0548,0.3360,5.5940,0.4947,9.3144,0.5322,10.8442,0.0915
+test,True,916,91,5.7263,-0.0002,5.7752,0.1563,6.9410,-0.0002,7.1327,-3.4868,0.3472,7.1146,0.4782,11.1189,0.5197,12.3767,0.0426
+validation,False,69042,6438,4.9318,-0.0005,5.0947,0.0690,5.7894,-0.0005,5.1088,0.0606,0.3365,5.4971,0.4870,9.1368,0.5219,10.5768,0.0977
+validation,True,3529,362,5.9401,-0.0004,5.9874,0.1322,7.0651,-0.0004,7.4194,-3.7408,0.3395,6.8700,0.4746,11.0523,0.5004,12.2297,0.0387

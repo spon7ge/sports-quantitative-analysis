@@ -9,6 +9,9 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
+from game_events.credit import credit_rates, profile_with_credit
+from game_events.links import SHOT_COLUMNS, TURNOVER_COLUMNS, EventLinks
+from pbp_guard import links_before
 from shared_events import (
     EventModel,
     allocate_events,
@@ -164,6 +167,159 @@ def test_extra_rebounds_do_not_push_the_rate_above_one():
     game2 = trained.loc[trained["game_id"].eq("g2")].iloc[0]
     assert game2["p_rebound"] == pytest.approx(1.0)
     assert game2["p_oreb"] == pytest.approx(0.5)
+
+
+def _chance(game_id, outcome, rebounder):
+    row = {
+        "game_id": game_id,
+        "shooter_id": 2,
+        "zone": "rim",
+        "outcome": outcome,
+        "rebounder_id": rebounder,
+        "offense_team_id": 10,
+        "defense_team_id": 20,
+    }
+    for index in range(1, 6):
+        row[f"off_{index}"] = index
+        row[f"def_{index}"] = index + 5
+    return row
+
+
+def _credit_logs():
+    quiet = {"ast": 0.0, "stl": 0.0, "blk": 0.0, "team_ast": 0.0, "team_stl": 0.0, "team_blk": 0.0}
+    return pd.DataFrame(
+        [
+            _row(
+                game_id="g0",
+                game_date="2024-01-01",
+                oreb=0.0,
+                dreb=0.0,
+                team_oreb=0.0,
+                **quiet,
+            ),
+            _row(
+                game_id="g1",
+                game_date="2024-01-15",
+                oreb=2.0,
+                dreb=0.0,
+                team_oreb=2.0,
+                **quiet,
+            ),
+            _row(
+                game_id="g2",
+                game_date="2024-02-01",
+                oreb=0.0,
+                dreb=0.0,
+                team_oreb=0.0,
+                team_fga=10.0,
+                team_fgm=0.0,
+                opp_fga=8.0,
+                opp_dreb=4.0,
+                **quiet,
+            ),
+            _row(
+                player_id=6,
+                team_id=20,
+                game_id="g2",
+                game_date="2024-02-01",
+                oreb=0.0,
+                dreb=4.0,
+                team_oreb=0.0,
+                team_fga=8.0,
+                team_fgm=0.0,
+                opp_fga=10.0,
+                opp_dreb=0.0,
+                **quiet,
+            ),
+        ]
+    )
+
+
+def _credit_links():
+    rebounds = pd.DataFrame(
+        [_chance("g0", "oreb", 1) for _ in range(5)]
+        + [_chance("g1", "oreb", 1) for _ in range(2)]
+        + [_chance("g2", "dreb", 6) for _ in range(4)]
+    )
+    return EventLinks(
+        pd.DataFrame(columns=list(SHOT_COLUMNS)),
+        rebounds,
+        pd.DataFrame(columns=list(TURNOVER_COLUMNS)),
+    )
+
+
+def test_live_rates_use_event_links_from_before_the_slate():
+    """The slate-day game stays out. An earlier game stays in."""
+    logs = _credit_logs()
+    slate = _slate()
+    links = _credit_links()
+    base = live_events(logs, slate)
+    early = links_before(links, slate["game_date"].iloc[0], logs)
+    expected = profile_with_credit(base, credit_rates(early))
+    live = live_events(logs, slate, links=links)
+
+    assert set(early.rebounds["game_id"]) == {"g0", "g1"}
+    assert live["ast_per_min"].iloc[0] == pytest.approx(base["ast_per_min"].iloc[0])
+    assert live["oreb_per_chance"].iloc[0] == pytest.approx(
+        expected["oreb_per_chance"].iloc[0]
+    )
+    leaked = profile_with_credit(base, credit_rates(links))
+    assert live["oreb_per_chance"].iloc[0] != pytest.approx(
+        float(leaked["oreb_per_chance"].iloc[0])
+    )
+
+
+def test_empty_links_leave_the_minute_rates():
+    live = live_events(
+        _logs(),
+        _slate(),
+        links=EventLinks(
+            pd.DataFrame(columns=["game_id"]),
+            pd.DataFrame(columns=["game_id"]),
+            pd.DataFrame(columns=["game_id"]),
+        ),
+    )
+    assert "oreb_per_chance" not in live.columns
+
+
+def test_live_links_must_be_event_links():
+    with pytest.raises(ValueError, match="EventLinks"):
+        live_events(_logs(), _slate(), links=pd.DataFrame())
+
+
+def test_a_missing_chance_rate_keeps_the_minute_weight():
+    n_sims = 6
+    offense = _players(
+        {
+            "p_rebound": 1.0,
+            "p_oreb": 1.0,
+            "assisted_rate": 0.0,
+            "p_steal": 0.0,
+            "p_block": 0.0,
+        },
+        [{"player_id": 1, "oreb_per_min": 0.4, "oreb_per_chance": np.nan}],
+    )
+    defense = _players(
+        {
+            "p_rebound": 0.0,
+            "p_oreb": 0.0,
+            "assisted_rate": 0.0,
+            "p_steal": 0.0,
+            "p_block": 0.0,
+        },
+        [{"player_id": 2, "dreb_per_min": 0.2}],
+    )
+    drawn = allocate_events(
+        _model(),
+        {"OFF": offense, "DEF": defense},
+        {
+            "OFF": _shots(n_sims, [4], [0], [0]),
+            "DEF": _shots(n_sims, [0], [0], [0]),
+        },
+        {"OFF": np.ones((n_sims, 1)), "DEF": np.ones((n_sims, 1))},
+        np.random.default_rng(1),
+    )
+    assert np.array_equal(drawn["OFF"]["OREB"].sum(axis=1), np.full(n_sims, 4))
 
 
 def test_live_rates_keep_the_latest_completed_game():

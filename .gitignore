@@ -6,6 +6,7 @@ data/props/
 data/raw/
 data/backtest/singleBets.csv
 data/backtest/slate_cache/
+data/backtest/environment_cache/
 data/odds/*.json
 data/historical/nba_historical_odds.parquet
 data/historical/nba_props.parquet
@@ -23,3 +24,5 @@ artifacts/models/
 .env
 .worktrees/
 artifacts/nba/
+nba_game_simulator/rotation_ticks.parquet
+nba_game_simulator/rotation_process.json

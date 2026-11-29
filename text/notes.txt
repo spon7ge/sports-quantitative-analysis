@@ -33,41 +33,27 @@ BR positions and rotowire game closing lines:
 python -m src.scrapers.basketball_reference_nba_positions --years 2027
 python -m src.scrapers.rotowire_nba_odds --seasons 2026
 
+python -m src.scrapers.run_all_odds --league nba --every 15  
+
 ------------------------------------------------------------------------------------------------------------------------------------------------------------
-.venv/bin/python - <<'PY'
-import sys
-from pathlib import Path
+.venv/bin/python scripts/write_nba_closing_lines.py 2026-11-23
 
-ROOT = Path(".").resolve()
-sys.path.insert(0, str(ROOT / "notebooks/nba/line_movement_analysis/src"))
+------------------------------------------------------------------------------------------------------------------------------------------------------------
+if prizepicks fails 
 
-from line_movement.closing import write_closing_files, write_team_closing_files
-from src.scrapers.nba.nba_rotowire_lineup import write_lineup_closing_files
+Start Chrome again and leave that terminal alone:
 
-PROPS = ROOT / "data" / "props"
-PROP_BOOKS = (
-    "prizepicks",
-    "underdog",
-    "fanduel",
-    "draftkings",
-    "novig",
-    "prophetx",
-    "pinnacle",
-)
-TEAM_BOOKS = ("fanduel", "draftkings", "novig", "prophetx", "pinnacle")
-FOLDERS = {**{book: book for book in PROP_BOOKS}, "underdog": "underdogs"}
 
-for book in PROP_BOOKS:
-    folder = PROPS / FOLDERS[book] / "nba"
-    written = write_closing_files(folder, folder / "closing", book=book)
-    print(book, "props", *[p.name for p in written if "2026-11-08" in p.name])
+"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" --remote-debugging-port=9222 --user-data-dir="/Users/alexgonzalez/Documents/nba_quant_analysis/data/props/prizepicks/.pw_profile" "https://app.prizepicks.com/"
+Wait until it prints DevTools listening on ws://127.0.0.1:9222/.... Clear any captcha in that Chrome window. Then, in a second terminal, run:
 
-for book in TEAM_BOOKS:
-    folder = PROPS / book / "nba"
-    written = write_team_closing_files(folder, folder / "team_closing_lines", book=book)
-    print(book, "teams", *[p.name for p in written if "2026-11-08" in p.name])
 
-lineups = PROPS / "rotowire_nba_lineup"
-written = write_lineup_closing_files(lineups, lineups / "closing")
-print("rotowire", *[p.name for p in written if "2026-11-08" in p.name])
-PY
+PRIZEPICKS_CDP=1 python -m src.scrapers.nba.nba_prizepick
+Keep the Chrome terminal running until the scraper prints a saved file.
+
+
+ideas:
+remove current layer 2 and change to player_rotation
+new Layer 3 — Usage / Ball Distribution over baseline
+    - Usage / ball distribution = conditional per-possession allocation (e.g., "In this lineup vs. this opponent, Lillard gets 32% of on-ball possessions, 22% of off-ball"). 
+    Changes every game based on who's in, who's out, matchup, game state.

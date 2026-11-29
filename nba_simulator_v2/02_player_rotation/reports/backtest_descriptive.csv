@@ -1,0 +1,5 @@
+window,mode,team_games,pred_participants,obs_participants,pred_lineup_changes,obs_lineup_changes,pred_mean_spell_minutes,obs_mean_spell_minutes,pred_zero_minute_available
+test,exact,791,9.9772,11.4096,18.6615,18.2086,5.2634,5.2697,1.4337
+test,transfer,1436,9.8580,10.5759,18.6069,18.2089,5.2928,5.3000,0.7228
+validation,exact,2727,9.7012,11.1654,16.7927,16.3484,5.6384,5.5944,1.4641
+validation,transfer,4030,9.6334,10.3437,16.9989,16.7459,5.6071,5.5974,0.7105

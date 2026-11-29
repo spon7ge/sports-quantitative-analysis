@@ -182,9 +182,13 @@ class ClosingBoards:
     skipped_blank_lines: int
 
 
-def _listing_key(line: ListedLine) -> str:
-    """Separate the same player when one snapshot lists two games."""
-    if line.starts_at is None:
+def _listing_key(line: ListedLine, *, split_starts: bool) -> str:
+    """Separate two games for one player listed in the same snapshot.
+
+    A start time that changes on a later snapshot is a revision of the same
+    game. Splitting on that revision records two closes.
+    """
+    if line.starts_at is None or not split_starts:
         return line.player
     return f"{line.player}\x1f{line.starts_at.isoformat()}"
 
@@ -265,11 +269,18 @@ def closing_boards(
     lines_at: dict[tuple[str, int], list[ListedLine]] = defaultdict(list)
     skipped = 0
     for index, snap in enumerate(ordered):
+        starts_by_player: dict[str, set[datetime]] = defaultdict(set)
+        for line in snap.lines:
+            if line.player.strip() and line.starts_at is not None:
+                starts_by_player[line.player].add(line.starts_at)
         for line in snap.lines:
             if not line.player.strip():
                 skipped += 1
                 continue
-            identity = _listing_key(line)
+            identity = _listing_key(
+                line,
+                split_starts=len(starts_by_player[line.player]) > 1,
+            )
             indexes = presence[identity]
             if not indexes or indexes[-1] != index:
                 indexes.append(index)
@@ -405,13 +416,20 @@ def write_closing_files(
     *,
     book: str = "prizepicks",
     max_gap: timedelta = MAX_GAP,
+    on: date | None = None,
 ) -> list[Path]:
-    """Write one closing-line JSON per Pacific date that has at least one player."""
+    """Write one closing-line JSON per Pacific date that has at least one player.
+
+    ``on`` writes only that Pacific date. Snapshots from other dates stay
+    loaded, because a close is the last listing before the next fetch.
+    """
     spec = _require_book(book)
     boards = closing_boards(load_book_snapshots(book, folder), max_gap=max_gap)
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for day, rows in boards.by_date.items():
+        if on is not None and day != on:
+            continue
         if not rows:
             logger.info(
                 "no closing players on %s left_out=%s",
@@ -440,17 +458,22 @@ def write_team_closing_files(
     *,
     book: str,
     max_gap: timedelta = MAX_GAP,
+    on: date | None = None,
 ) -> list[Path]:
     """Write one full-game team close per Pacific date.
 
     The folder is the book's snapshot directory. ``out_dir`` is where
-    ``team_closing_lines`` files are written.
+    ``team_closing_lines`` files are written. ``on`` writes only that
+    Pacific date. Snapshots from other dates stay loaded, because a close
+    is the last listing before the next fetch.
     """
     spec = _require_team_book(book)
     boards = closing_boards(load_team_snapshots(book, folder), max_gap=max_gap)
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for day, rows in boards.by_date.items():
+        if on is not None and day != on:
+            continue
         if not rows:
             continue
         path = out_dir / spec.closing_name.format(date=day.isoformat())

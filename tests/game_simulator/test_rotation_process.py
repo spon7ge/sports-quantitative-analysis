@@ -12,18 +12,26 @@ import pytest
 from game_rotations import (
     expand_stints,
     fit_rotation_process,
+    minutes_from_process,
+    shared_timeouts,
     simulate_rotations,
 )
 from game_rotations.process import (
     BlowoutRule,
     ClosingRule,
     ExitMixture,
+    FoulContextProcess,
     FoulProcess,
+    ReplacementModel,
     RotationProcess,
     StintHazard,
+    TimeoutProcess,
     ahead_of_foul_pace,
     blowout_threshold,
     late_closeness,
+    sample_timeout_times,
+    timeout_decisions,
+    _timeout_allowed,
 )
 from game_rotations.segments import invalid_segment_count
 
@@ -71,6 +79,33 @@ def _roster(
 
 def _path(margin, n_ticks=48) -> np.ndarray:
     return np.full(n_ticks, margin, dtype=float)
+
+
+def _fit_ticks(n, rng):
+    elapsed = rng.uniform(0, 47, n)
+    return pd.DataFrame(
+        {
+            "game_id": [f"g{i // 30}" for i in range(n)],
+            "team_id": "10",
+            "player_id": "1",
+            "stint_minutes": rng.uniform(0, 12, n),
+            "fatigue_minutes": elapsed,
+            "timeout": (rng.random(n) < 0.1).astype(float),
+            "rotation_sub": 0.0,
+            "fouls": 0.0,
+            "elapsed_minutes": elapsed,
+            "foul_trouble_exit": 0.0,
+            "margin": 0.0,
+            "minutes_left": 48 - elapsed,
+            "is_starter": 1.0,
+            "blowout_exit": 0.0,
+            "injury_exit": 0.0,
+            "ejection_exit": 0.0,
+            "blowout_benched": 0.0,
+            "inside_threshold": 0.0,
+            "returned": 0.0,
+        }
+    )
 
 
 def test_foul_pace_and_blowout_threshold_are_explicit():
@@ -161,6 +196,58 @@ def test_foul_trouble_cuts_minutes_and_points_together():
     assert draw.points[:, 0].mean() < draw.points[:, 1].mean()
     assert correlation > 0.75
     assert np.all(draw.fouls[:, 0] >= draw.fouls[:, 1])
+
+
+def test_bonus_and_opponent_context_raise_foul_rates():
+    base = _quiet()
+    flat = RotationProcess(
+        base.stint,
+        base.foul,
+        base.blowout,
+        base.exits,
+        base.closing,
+        feed_driven=True,
+        foul_context=FoulContextProcess(),
+    )
+    contextual = RotationProcess(
+        base.stint,
+        base.foul,
+        base.blowout,
+        base.exits,
+        base.closing,
+        feed_driven=True,
+        foul_context=FoulContextProcess(
+            bonus=np.log(3.0),
+            opponent=np.log(2.0),
+            opponent_center=0.0,
+        ),
+    )
+    # A sixth foul removes a player for good. The bench has to be deep enough
+    # that those disqualifications still leave five players who can stand.
+    ids = [str(i) for i in range(1, 49)]
+    low = pd.DataFrame(
+        {
+            "player_id": ids,
+            "is_starter": [i <= 5 for i in range(1, 49)],
+            "foul_rate": 0.12,
+            "opponent_foul_draw": 0.0,
+        }
+    )
+    high = low.copy()
+    high["opponent_foul_draw"] = 1.0
+
+    flat_draw = simulate_rotations(
+        flat, low, _path(0.0), np.random.default_rng(21), n=300
+    )
+    bonus_draw = simulate_rotations(
+        contextual, low, _path(0.0), np.random.default_rng(21), n=300
+    )
+    opponent_draw = simulate_rotations(
+        contextual, high, _path(0.0), np.random.default_rng(21), n=300
+    )
+
+    assert bonus_draw.fouls.sum(axis=1).mean() > flat_draw.fouls.sum(axis=1).mean()
+    assert opponent_draw.fouls.sum(axis=1).mean() > bonus_draw.fouls.sum(axis=1).mean()
 
 
 def test_a_short_bench_still_fields_five_in_a_blowout():
@@ -286,6 +373,420 @@ def test_timeouts_and_long_stints_bring_the_bench_in():
 
     assert quiet.minutes[:, 5:].sum(axis=1).mean() < 2
     assert active.minutes[:, 5:].sum(axis=1).mean() > 15
+
+
+def test_timeout_model_samples_seeded_in_range_event_times():
+    model = TimeoutProcess(
+        intercept=-1.0,
+        elapsed=1.5,
+        margin=-0.1,
+        counts=(3,),
+        count_probabilities=(1.0,),
+    )
+    path = np.linspace(0, 12, 48)
+
+    first = sample_timeout_times(model, path, np.random.default_rng(70))
+    repeated = sample_timeout_times(model, path, np.random.default_rng(70))
+    other = sample_timeout_times(model, path, np.random.default_rng(71))
+
+    assert np.array_equal(first, repeated)
+    assert not np.array_equal(first, other)
+    assert np.isfinite(first).all()
+    assert ((first >= 0) & (first < 48)).all()
+    assert len(first) <= 7
+
+
+def test_timeout_sample_stops_at_the_minutes_that_have_weight():
+    model = TimeoutProcess(
+        intercept=0.0,
+        elapsed=0.0,
+        margin=-1.0,
+        counts=(20,),
+        count_probabilities=(1.0,),
+    )
+    path = np.array([0.0] * 10 + [800.0] * 38)
+
+    drawn = sample_timeout_times(model, path, np.random.default_rng(4))
+
+    assert len(drawn) <= 7
+    assert (drawn < 10).all()
+
+
+def test_regulation_and_overtime_inventory_are_hard_caps():
+    certain = TimeoutProcess(intercept=40.0, elapsed=0.0, margin=0.0, lead=0.0)
+    regulation = sample_timeout_times(
+        certain, np.zeros(48), np.random.default_rng(1)
+    )
+    overtime = sample_timeout_times(
+        certain, np.zeros(58), np.random.default_rng(1)
+    )
+
+    assert np.array_equal(regulation, np.arange(7, dtype=float))
+    assert np.array_equal(
+        overtime, np.array([0, 1, 2, 3, 4, 5, 6, 48, 49, 53, 54], dtype=float)
+    )
+
+
+def test_fourth_quarter_and_late_window_caps():
+    seven = [float(minute) for minute in range(7)]
+    fourth = [36.0, 37.0, 38.0, 39.0]
+    late = [45.0, 46.0]
+
+    assert _timeout_allowed(10.0, seven) is False
+    assert _timeout_allowed(40.0, fourth[:3]) is True
+    assert _timeout_allowed(40.0, fourth) is False
+    assert _timeout_allowed(46.0, late) is False
+    assert _timeout_allowed(44.0, late) is True
+    assert _timeout_allowed(50.0, seven + [48.0, 49.0]) is False
+    assert _timeout_allowed(53.0, seven + [48.0, 49.0]) is True
+
+
+def test_the_trailing_team_calls_its_own_timeouts():
+    process = RotationProcess(
+        StintHazard(-40.0, 0.0, 0.0, 0.0),
+        _quiet().foul,
+        _quiet().blowout,
+        _quiet().exits,
+        _quiet().closing,
+        feed_driven=True,
+        timeout_model=TimeoutProcess(
+            intercept=0.0,
+            elapsed=0.0,
+            margin=0.0,
+            lead=-0.8,
+            counts=(1,),
+            count_probabilities=(1.0,),
+        ),
+    )
+    path = np.full(48, 15.0)
+    environment = pd.DataFrame({"is_home": [1.0]})
+    environment.attrs["margin_path"] = [path]
+    stoppages, leader, trailer = timeout_decisions(
+        process, path, np.random.default_rng(8), reference_is_home=True
+    )
+    marks = shared_timeouts(process, environment, np.random.default_rng(8))
+
+    assert len(trailer) > len(leader)
+    assert set(stoppages) == set(leader) | set(trailer)
+    assert np.array_equal(marks[0], stoppages)
+    assert not np.array_equal(leader, trailer)
+
+
+def test_a_missed_window_charges_the_mandatory_timeout_to_one_team():
+    process = RotationProcess(
+        StintHazard(-40.0, 0.0, 0.0, 0.0),
+        _quiet().foul,
+        _quiet().blowout,
+        _quiet().exits,
+        _quiet().closing,
+        feed_driven=True,
+        timeout_model=TimeoutProcess(intercept=-40.0),
+    )
+    path = np.zeros(48)
+    _, home, away = timeout_decisions(
+        process, path, np.random.default_rng(2), reference_is_home=True
+    )
+    _, visitor, host = timeout_decisions(
+        process, path, np.random.default_rng(2), reference_is_home=False
+    )
+
+    assert set(home) == {5.0, 17.0, 29.0, 41.0}
+    assert set(away) == {9.0, 21.0, 33.0, 45.0}
+    assert set(host) == set(home)
+    assert set(visitor) == set(away)
+
+
+def test_one_timeout_is_applied_to_both_walks():
+    process = RotationProcess(
+        StintHazard(-40.0, 0.0, 0.0, 80.0),
+        _quiet().foul,
+        _quiet().blowout,
+        _quiet().exits,
+        _quiet().closing,
+        feed_driven=True,
+        timeout_model=TimeoutProcess(counts=(1,), count_probabilities=(1.0,)),
+    )
+    role = pd.DataFrame(
+        {
+            "player_id": _STARTERS + _BENCH,
+            "is_starter": [1] * 5 + [0] * 5,
+            "available": 1,
+        }
+    )
+    environment = pd.DataFrame({"game_minutes": [48.0]})
+    environment.attrs["margin_path"] = [np.zeros(48)]
+
+    fixed = [np.array([6.0])]
+    _, home = minutes_from_process(
+        process, role, environment, np.random.default_rng(5), timeouts=fixed
+    )
+    _, away = minutes_from_process(
+        process, role, environment, np.random.default_rng(5), timeouts=fixed
+    )
+    _, quiet = minutes_from_process(
+        process,
+        role,
+        environment,
+        np.random.default_rng(5),
+        timeouts=[np.array([])],
+    )
+
+    def period_starts(schedule):
+        return [piece["start_min"] for piece in schedule if piece["period"] == 1]
+
+    assert period_starts(home[0]) == period_starts(away[0])
+    assert 6.0 in period_starts(home[0])
+    assert period_starts(quiet[0]) == [0.0]
+
+
+def test_sampled_timeouts_activate_the_live_sit_hazard():
+    base = _quiet()
+    quiet = RotationProcess(
+        StintHazard(-20.0, 0.0, 0.0, 20.0),
+        base.foul,
+        base.blowout,
+        base.exits,
+        base.closing,
+        feed_driven=True,
+        timeout_model=TimeoutProcess(intercept=-40.0),
+    )
+    active = RotationProcess(
+        quiet.stint,
+        quiet.foul,
+        quiet.blowout,
+        quiet.exits,
+        quiet.closing,
+        feed_driven=True,
+        timeout_model=TimeoutProcess(intercept=40.0),
+    )
+
+    no_marks = simulate_rotations(
+        quiet, _roster(), _path(0.0), np.random.default_rng(74), n=40
+    )
+    sampled = simulate_rotations(
+        active, _roster(), _path(0.0), np.random.default_rng(75), n=40
+    )
+
+    assert no_marks.minutes[:, 5:].sum(axis=1).mean() < 2
+    assert sampled.minutes[:, 5:].sum(axis=1).mean() > 10
+
+
+def test_fit_uses_direct_margin_and_foul_covariates_for_sits():
+    rng = np.random.default_rng(71)
+    n = 8000
+    elapsed = rng.uniform(1, 47, n)
+    margin = rng.uniform(0, 25, n)
+    fouls = rng.poisson(1.5, n).astype(float)
+    ahead = fouls - 6 * elapsed / 48
+    eta = -4.0 + 0.10 * margin + 0.65 * ahead
+    sit = rng.random(n) < 1 / (1 + np.exp(-eta))
+    ticks = _fit_ticks(n, rng)
+    ticks["elapsed_minutes"] = elapsed
+    ticks["minutes_left"] = 48 - elapsed
+    ticks["margin"] = margin
+    ticks["fouls"] = fouls
+    ticks["sit"] = sit.astype(float)
+    ticks["incoming_player_id"] = np.where(sit, "6", "")
+    ticks["position"] = "G"
+    ticks["incoming_position"] = "F"
+    ticks["foul_event"] = 0.0
+    ticks["bonus"] = 0.0
+
+    process, _ = fit_rotation_process(ticks)
+
+    assert process.stint.margin > 0
+    assert process.stint.foul_ahead > 0
+
+
+def test_a_trailing_team_is_the_one_that_gets_charged():
+    rng = np.random.default_rng(9)
+    n = 2000
+    margin = np.linspace(-20, 20, n)
+    chance = 1 / (1 + np.exp(0.15 * margin))
+    called = rng.random(n) < chance
+    ticks = _fit_ticks(n, rng)
+    ticks["game_id"] = "g1"
+    ticks["elapsed_minutes"] = np.linspace(0, 47, n)
+    ticks["minutes_left"] = 48 - ticks["elapsed_minutes"]
+    ticks["margin"] = margin
+    ticks["timeout"] = 1.0
+    ticks["team_timeout"] = called.astype(float)
+    ticks["sit"] = (rng.random(n) < 0.15).astype(float)
+
+    process, _ = fit_rotation_process(ticks)
+
+    assert process.timeout_model.lead < 0
+
+
+def test_replacement_pair_and_position_choose_the_actual_incoming_player():
+    base = _quiet()
+    process = RotationProcess(
+        StintHazard(-20.0, 0.0, 0.0, 0.0),
+        base.foul,
+        base.blowout,
+        base.exits,
+        base.closing,
+        replacement=ReplacementModel(pairs=(("1", "6", 20.0),)),
+    )
+    roster = _roster()
+    roster["position"] = ["G", "G", "G", "G", "F", "F", "C", "F", "G", "C"]
+    roster["sit_bias"] = [40.0] + [-40.0] * 9
+
+    draw = simulate_rotations(process, roster, _path(0.0), np.random.default_rng(72))
+    first = set(draw.segments[0][0]["players"])
+
+    assert "1" not in first
+    assert "6" in first
+
+
+def test_replacement_rejects_an_all_guard_five():
+    base = _quiet()
+    process = RotationProcess(
+        base.stint,
+        base.foul,
+        base.blowout,
+        base.exits,
+        base.closing,
+        replacement=ReplacementModel(
+            pairs=(("5", "6", 50.0), ("5", "7", 1.0)),
+        ),
+    )
+    roster = _roster()
+    roster["position"] = ["G", "G", "G", "G", "F", "G", "C", "F", "G", "C"]
+    roster["sit_bias"] = [-40.0] * 4 + [40.0] + [-40.0] * 5
+
+    draw = simulate_rotations(process, roster, _path(0.0), np.random.default_rng(73))
+    first = set(draw.segments[0][0]["players"])
+
+    assert "6" not in first
+    assert "7" in first
+
+
+def test_an_exit_wakes_a_resting_player_instead_of_leaving_four():
+    base = _quiet()
+    process = RotationProcess(
+        base.stint,
+        base.foul,
+        base.blowout,
+        ExitMixture(0.0, 0.0, 1 / 48, 1 / 48),
+        base.closing,
+        feed_driven=True,
+    )
+    roster = _roster().iloc[:6].reset_index(drop=True)
+    injured = np.zeros(len(roster))
+    injured[1] = 1.0
+    roster["injury_rate"] = injured
+    roster["ejection_rate"] = 0.0
+    roster["sit_bias"] = [40.0, -40.0, -40.0, -40.0, -40.0, -40.0]
+
+    draw = simulate_rotations(process, roster, _path(0.0), np.random.default_rng(19))
+
+    assert draw.minutes.sum() == pytest.approx(5 * 48)
+    assert draw.minutes[0, 1] == pytest.approx(1.0)
+    assert draw.minutes[0, 0] > 40
+
+
+def test_a_sit_with_no_legal_replacement_keeps_five_on_the_floor():
+    base = _quiet()
+    process = RotationProcess(
+        StintHazard(-20.0, 0.0, 0.0, 0.0),
+        base.foul,
+        base.blowout,
+        base.exits,
+        base.closing,
+        feed_driven=True,
+    )
+    roster = _roster().iloc[:5].reset_index(drop=True)
+    roster["sit_bias"] = 80.0
+
+    draw = simulate_rotations(process, roster, _path(0.0), np.random.default_rng(22))
+
+    assert draw.minutes.shape == (1, 5)
+    assert draw.minutes.sum() == pytest.approx(5 * 48)
+    assert draw.minutes[0] == pytest.approx(48.0)
+    assert (draw.minutes[0] >= 0).all()
+    assert (draw.minutes[0] <= 48).all()
+    for segment in draw.segments[0]:
+        assert len(segment["players"]) == 5
+        assert len(set(segment["players"])) == 5
+
+
+@pytest.mark.parametrize("feed_driven", [False, True])
+def test_an_exit_with_fewer_than_five_available_is_invalid(feed_driven):
+    base = _quiet()
+    process = RotationProcess(
+        base.stint,
+        base.foul,
+        base.blowout,
+        ExitMixture(0.0, 0.0, 0.0, 0.0),
+        base.closing,
+        feed_driven=feed_driven,
+    )
+    roster = _roster().iloc[:5].reset_index(drop=True)
+    injured = np.zeros(len(roster))
+    injured[0] = 1.0
+    roster["injury_rate"] = injured
+    roster["ejection_rate"] = 0.0
+
+    with pytest.raises(ValueError, match="fewer than five"):
+        simulate_rotations(process, roster, _path(0.0), np.random.default_rng(23))
+
+
+def test_lineup_compatibility_outranks_roster_order():
+    base = _quiet()
+    process = RotationProcess(
+        StintHazard(-20.0, 0.0, 0.0, 0.0),
+        base.foul,
+        base.blowout,
+        base.exits,
+        base.closing,
+        replacement=ReplacementModel(pairs=(("1", "6", 25.0),)),
+    )
+    # 7 is ahead of 6 on the roster. Nothing records 5 -> 7 or 5 -> 6, and a
+    # center leaving for a guard is not a position match. 6 has come in for a
+    # player who stays, so that learned fit should beat roster order.
+    roster = pd.DataFrame(
+        {
+            "player_id": ["1", "2", "3", "4", "5", "7", "6"],
+            "is_starter": [True, True, True, True, True, False, False],
+            "position": ["G", "G", "F", "F", "C", "G", "G"],
+            "sit_bias": [-80.0, -80.0, -80.0, -80.0, 80.0, -80.0, -80.0],
+        }
+    )
+
+    draw = simulate_rotations(process, roster, _path(0.0), np.random.default_rng(24))
+    first = set(draw.segments[0][0]["players"])
+
+    assert first == {"1", "2", "3", "4", "6"}
+    assert draw.minutes.sum() == pytest.approx(5 * 48)
+    assert (draw.minutes[0] >= 0).all()
+    assert (draw.minutes[0] <= 48).all()
+    assert draw.minutes[0, 4] == pytest.approx(0.0)
+    assert draw.minutes[0, 6] == pytest.approx(48.0)
+
+
+def test_a_guard_fills_in_when_that_is_the_only_way_back_to_five():
+    base = _quiet()
+    process = RotationProcess(
+        base.stint,
+        base.foul,
+        base.blowout,
+        ExitMixture(0.0, 0.0, 0.0, 0.0),
+        base.closing,
+        feed_driven=True,
+    )
+    roster = _roster().iloc[:6].reset_index(drop=True)
+    roster["position"] = ["G", "G", "G", "G", "F", "G"]
+    injured = np.zeros(len(roster))
+    injured[4] = 1.0
+    roster["injury_rate"] = injured
+    roster["ejection_rate"] = 0.0
+    roster["sit_bias"] = -40.0
+
+    draw = simulate_rotations(process, roster, _path(0.0), np.random.default_rng(21))
+
+    assert draw.minutes.sum() == pytest.approx(5 * 48)
+    assert "6" in set(draw.segments[0][1]["players"])
 
 
 def test_injury_and_ejection_remove_a_player_for_good():

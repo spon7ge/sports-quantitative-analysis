@@ -1,0 +1,5 @@
+window,mode,player_games,team_games,mae_template_mean,bias_template_mean,mae_template_median,bias_template_median,mae_recent_schedule,bias_recent_schedule,mae_mean_benchmark,bias_mean_benchmark,coverage_50,width_50,coverage_80,width_80,coverage_90,width_90,mean_p_zero_for_participants
+test,exact,9026,791,5.0201,-0.0002,5.1073,0.0097,5.3596,-0.0002,4.8836,1.0919,0.1893,3.0732,0.2326,3.8601,0.2335,3.9135,0.1256
+test,transfer,15224,1439,4.9988,-0.0002,5.2270,0.1254,6.2722,-0.0002,5.2605,-0.7732,0.4237,7.1800,0.6491,12.6567,0.7085,15.0455,0.0683
+validation,exact,30599,2741,4.8928,-0.0003,4.9937,-0.0043,5.2112,-0.0003,4.8342,1.1004,0.2148,3.3153,0.2633,4.3033,0.2657,4.3691,0.1309
+validation,transfer,41972,4059,5.0450,-0.0006,5.2435,0.1278,6.3182,-0.0006,5.5033,-1.0170,0.4254,7.2031,0.6491,12.8216,0.7069,15.2415,0.0685

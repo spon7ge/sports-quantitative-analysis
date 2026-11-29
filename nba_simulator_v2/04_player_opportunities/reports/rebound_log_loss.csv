@@ -1,0 +1,9 @@
+metric,window,season,events,log_loss,uniform_no_history_share,linkage_errors,lineup_missing,uniform_five_log_loss
+resolution_type,validation,2022-23,126212,1.0604325829511831,0.0,,,
+resolution_type,validation,2023-24,126157,1.0572126650825546,0.0,,,
+resolution_type,validation,2024-25,128428,1.0749410125068306,0.0,,,
+resolution_type,test,2025-26,129241,1.1075871747934358,0.0,,,
+resolution_type,validation,all,380797,1.0642589613428723,0.0,,,
+resolution_type,test,all,129241,1.1075871747934358,0.0,,,
+player_given_side,validation,all,320275,1.5166422979073788,,96.0,2112.0,1.6094379124341003
+player_given_side,test,all,107396,1.5231717274774805,,30.0,246.0,1.6094379124341003

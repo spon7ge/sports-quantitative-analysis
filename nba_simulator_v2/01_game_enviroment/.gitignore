@@ -1,0 +1,5 @@
+# Regenerable with `python -m l1env <step>` (tables ~200 MB, models, caches, logs)
+artifacts/
+__pycache__/
+.pytest_cache/
+.ruff_cache/

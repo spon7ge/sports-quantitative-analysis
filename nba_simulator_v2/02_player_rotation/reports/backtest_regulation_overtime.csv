@@ -1,0 +1,5 @@
+window,scope,player_games,mae_template,mae_recent_schedule,bias_template,team_games,mean_observed_overtime_minutes
+test,regulation (accepted targets),24220,4.9622,5.8755,0.0000,,
+test,overtime extension (retrospective OT count),895,1.6550,,0.0000,89.0000,2.8212
+validation,regulation (accepted targets),72134,4.9255,5.7846,0.0000,,
+validation,overtime extension (retrospective OT count),3438,1.6184,,-0.0000,353.0000,2.8578

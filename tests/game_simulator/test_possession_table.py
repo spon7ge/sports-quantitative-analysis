@@ -400,6 +400,105 @@ def test_shooting_foul_trip_is_not_a_field_goal():
     assert result.iloc[1].margin == -1
 
 
+def test_reviewed_flagrant_free_throws_keep_their_attempts_without_a_number():
+    # A replay strips "1 of 2" from the free throw. The lane tap between them
+    # is the dead-ball rebound, and the ball stays with the shooting team.
+    rows = [
+        *opening(),
+        ev(
+            n=3,
+            action="Foul",
+            sub="Personal",
+            team=AWAY,
+            player=6,
+            name="Foxtrot",
+            clock="PT10M00.00S",
+            description="Foxtrot P.FOUL (P1.T1)",
+        ),
+        ev(
+            n=4,
+            action="Foul",
+            sub="Flagrant Type 1",
+            team=AWAY,
+            player=6,
+            name="Foxtrot",
+            clock="PT10M00.00S",
+            description="Foxtrot FLAGRANT.FOUL.TYPE1 (P2.T2)",
+        ),
+        ev(
+            n=7,
+            action="Instant Replay",
+            sub="Overturn Ruling",
+            clock="PT10M00.00S",
+            description="Instant Replay",
+        ),
+        ev(
+            n=5,
+            action="Free Throw",
+            team=HOME,
+            player=1,
+            name="Alpha",
+            clock="PT10M00.00S",
+            description="MISS Alpha Free Throw",
+        ),
+        ev(
+            n=6,
+            action="Rebound",
+            sub="Normal Rebound",
+            team=0,
+            player=HOME,
+            name="",
+            clock="PT10M00.00S",
+            description="HOM Rebound",
+        ),
+        ev(
+            n=8,
+            action="Free Throw",
+            team=HOME,
+            player=1,
+            name="Alpha",
+            clock="PT10M00.00S",
+            home="1",
+            away="0",
+            description="Alpha Free Throw (1 PTS)",
+        ),
+        ev(
+            n=9,
+            action="Free Throw",
+            team=HOME,
+            player=1,
+            name="Alpha",
+            clock="PT10M00.00S",
+            home="2",
+            away="0",
+            description="Alpha Free Throw (2 PTS)",
+        ),
+        ev(
+            n=10,
+            action="Turnover",
+            sub="Bad Pass",
+            team=HOME,
+            player=2,
+            name="Bravo",
+            clock="PT09M40.00S",
+            description="Bravo Bad Pass Turnover",
+        ),
+        finish(11),
+    ]
+
+    result = table(rows)
+
+    assert list(result.terminal) == ["turnover"]
+    trip = result.iloc[0]
+    assert trip.shooting2_trips == 0 and trip.bonus_trips == 0 and trip.and1_trips == 0
+    assert trip.fta_shooting == 0 and trip.fta_bonus == 0
+    assert trip.ft_kinds == ("other",)
+    assert trip.ft_player_ids == (1,)
+    assert trip.ft_fta == (3,) and trip.ft_ftm == (2,)
+    assert trip.tov == 1
+    assert trip.offense_team_id == HOME
+
+
 def test_three_shot_foul_is_its_own_trip():
     rows = [
         *opening(),

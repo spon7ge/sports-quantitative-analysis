@@ -151,14 +151,17 @@ _GAME_MARKET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:alternate\s+)?(?:total\s+points|game\s+total)(?:\s*\([^)]*\))?$"),
     re.compile(r"team\s+total|over/under"),
     re.compile(r"\bto\s+win\b|winning\s+margin|\bseries\b|\bdraw\b"),
-    re.compile(r"\bquarter\b|\b1st\s+half\b|\bfirst\s+half\b|\bhalftime\b"),
+    re.compile(
+        r"\bquarter\b|\bqtr\b|\b1st\s+half\b|\bfirst\s+half\b|"
+        r"\b2nd\s+half\b|\bsecond\s+half\b|\bhalftime\b"
+    ),
     re.compile(r"both\s+teams|either\s+team|\brace\s+to\b|\bmargin\b"),
 )
 
 # Full-game lines on the NBA page. Period and alternate boards stay out so
 # they cannot be paired with another book's full-game number.
 _PERIOD_MARKET = re.compile(
-    r"\bquarter\b|\b1st\s+half\b|\bfirst\s+half\b|"
+    r"\bquarter\b|\bqtr\b|\b1st\s+half\b|\bfirst\s+half\b|"
     r"\b2nd\s+half\b|\bsecond\s+half\b|\bhalftime\b"
 )
 _TEAM_LINE_TYPES = {
@@ -643,6 +646,15 @@ def match_stat(text: str) -> str | None:
             return stat
     return None
 
+def is_milestone_market(market_name: str) -> bool:
+    """True for a threshold board such as ``8+ Rebounds`` or ``55+ Pts + Reb + Ast``.
+
+    The runner on these boards is the player, and the handicap is 0. The
+    number in the market name is the alternate, not the full-game main.
+    """
+    return bool(re.search(r"(?:^|\s)\d+(?:\.\d+)?\s*\+", market_name or ""))
+
+
 def is_game_market(market_name: str) -> bool:
     """True for game-level markets (moneyline, totals, innings) rather than props."""
     lowered = (market_name or "").lower()
@@ -916,6 +928,9 @@ def extract_event_picks(
         if is_game_market(market_name):
             counters["game_markets"] += 1
             continue
+        if is_milestone_market(market_name):
+            counters["milestone_markets"] = counters.get("milestone_markets", 0) + 1
+            continue
 
         market_player, stat_phrase = split_market_name(market_name)
         stat_name = match_stat(stat_phrase)
@@ -1024,6 +1039,7 @@ def extract_picks(
         "no_player": 0,
         "no_price": 0,
         "skipped_sport": 0,
+        "milestone_markets": 0,
     }
     unmatched: set[str] = set()
     picks: list[Pick] = []

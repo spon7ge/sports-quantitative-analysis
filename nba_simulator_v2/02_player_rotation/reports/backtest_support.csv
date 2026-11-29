@@ -1,0 +1,5 @@
+window,season,team_games,supported,exact,transfer,previous_season_fallback,target_reconstruction_accepted,no_feasible_template,role_ranks_required
+test,2025-26,2460,0.9065,0.3215,0.5850,0.0016,0.9980,69,161
+validation,2022-23,2460,0.9301,0.3780,0.5520,0.0061,0.9972,65,107
+validation,2023-24,2460,0.9207,0.4024,0.5183,0.0049,0.9980,71,124
+validation,2024-25,2460,0.9134,0.3337,0.5797,0.0061,0.9858,85,128

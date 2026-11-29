@@ -89,17 +89,25 @@ class _PostedLineup:
     lineup: tuple[dict[str, str | None], ...]
 
 
-def write_lineup_closing_files(folder: Path, out_dir: Path) -> list[Path]:
+def write_lineup_closing_files(
+    folder: Path,
+    out_dir: Path,
+    *,
+    on: date | None = None,
+) -> list[Path]:
     """Write one file per Pacific date that has a confirmed lineup.
 
     Opening is the first non-empty lineup posted for that team on the date.
     Closing is the last lineup marked confirmed that date. A game is included
-    when at least one side has a confirmed lineup.
+    when at least one side has a confirmed lineup. ``on`` writes only that
+    Pacific date.
     """
     by_date = _lineups_by_date(folder)
     out_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for day in sorted(by_date):
+        if on is not None and day != on:
+            continue
         games = _closing_games(by_date[day])
         if not games:
             continue

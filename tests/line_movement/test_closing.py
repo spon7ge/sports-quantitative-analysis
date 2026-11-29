@@ -176,6 +176,31 @@ def test_write_closing_files_emits_one_json_per_date(tmp_path: Path) -> None:
     assert payload["left_out"]["next_fetch_too_late"] == 0
 
 
+def test_write_closing_files_on_writes_only_the_requested_date(tmp_path: Path) -> None:
+    source = tmp_path / "in"
+    source.mkdir()
+    for day in ("2026-10-26", "2026-10-27"):
+        _write_snapshot(
+            source / f"prizepicks_nba_{day}_160000.json",
+            f"{day}T23:00:00Z",
+            [{"player": "Jalen Brunson", "stat_type": "Points", "line_score": 28.5,
+              "odds_type": "standard", "updated_at": f"{day}T22:00:00Z", "league": "NBA"}],
+        )
+        _write_snapshot(
+            source / f"prizepicks_nba_{day}_161500.json",
+            f"{day}T23:15:00Z",
+            [],
+        )
+    out = tmp_path / "out"
+    written = write_closing_files(source, out, on=date(2026, 10, 27))
+    assert [path.name for path in written] == [
+        "prizepicks_nba_closing_2026-10-27.json"
+    ]
+    assert [path.name for path in out.iterdir()] == [
+        "prizepicks_nba_closing_2026-10-27.json"
+    ]
+
+
 def test_opening_line_is_the_first_listing_on_the_pacific_date(tmp_path: Path) -> None:
     source = tmp_path / "in"
     source.mkdir()
@@ -244,6 +269,34 @@ def test_team_opening_is_the_first_full_game_board_that_day(tmp_path: Path) -> N
     closed = next(row for row in game["markets"] if row["side"] == "BOS")
     assert opened["american_price"] == -150
     assert closed["american_price"] == -170
+
+
+def test_write_team_closing_files_on_writes_only_the_requested_date(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "in"
+    source.mkdir()
+    for day in ("2026-10-26", "2026-10-27"):
+        _write_games(
+            source / f"novig_nba_{day}_230000_team.json",
+            f"{day}T23:00:00Z",
+            [_team_game(american=-170)],
+        )
+        _write_games(
+            source / f"novig_nba_{day}_231500_team.json",
+            f"{day}T23:15:00Z",
+            [],
+        )
+    out = tmp_path / "out"
+    written = write_team_closing_files(
+        source, out, book="novig", on=date(2026, 10, 26)
+    )
+    assert [path.name for path in written] == [
+        "novig_nba_team_closing_2026-10-26.json"
+    ]
+    assert [path.name for path in out.iterdir()] == [
+        "novig_nba_team_closing_2026-10-26.json"
+    ]
 
 
 def _write_close(path: Path, day: str, players: list[dict]) -> None:
@@ -746,6 +799,24 @@ def test_close_is_the_last_fetch_at_or_before_start_time() -> None:
     assert rows[0].closing_fetched_at == datetime(2026, 11, 3, 3, 0, tzinfo=UTC)
     assert rows[0].lines[0].american_price == -124
     assert rows[0].opening_lines[0].american_price == -120
+
+
+def test_a_revised_start_time_stays_one_close() -> None:
+    posted = datetime(2026, 11, 11, 1, 10, tzinfo=UTC)
+    revised = datetime(2026, 11, 11, 1, 12, tzinfo=UTC)
+    boards = closing_boards(
+        [
+            _snap("2026-11-10T22:45:53+00:00", [_started("1639904596", -101, posted)]),
+            _snap("2026-11-10T23:00:54+00:00", [_started("1639904596", -102, revised)]),
+            _snap("2026-11-11T01:01:55+00:00", [_started("1639904596", -102, revised)]),
+            _snap("2026-11-11T01:15:55+00:00", [_started("1639904596", -200, revised)]),
+        ]
+    )
+    rows = boards.by_date[date(2026, 11, 10)]
+    assert len(rows) == 1
+    assert rows[0].player == "1639904596"
+    assert rows[0].closing_fetched_at == datetime(2026, 11, 11, 1, 1, 55, tzinfo=UTC)
+    assert rows[0].lines[0].american_price == -102
 
 
 def test_two_games_in_one_snapshot_close_separately() -> None:
