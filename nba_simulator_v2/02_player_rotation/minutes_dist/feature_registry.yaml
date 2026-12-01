@@ -1,0 +1,176 @@
+# As-of-tipoff feature registry for the pregame minutes mixture.
+# allowed: true only when the value can be computed without the target game's result.
+# Snapshot times for the market columns are not stored anywhere in this repo.
+features:
+  - name: minutes_last
+    source: candidate-panel minutes, previous row for this player
+    known_at: after the player's previous candidate game, before this tipoff
+    allowed: true
+  - name: minutes_last_played
+    source: box score minutes of the player's previous appearance
+    known_at: after that appearance's game, before this tipoff
+    allowed: true
+  - name: roll_mean_5
+    source: mean of the previous 5 candidate-panel minute outcomes, zeros included
+    known_at: before this tipoff
+    allowed: true
+  - name: roll_mean_10
+    source: mean of the previous 10 candidate-panel minute outcomes, zeros included
+    known_at: before this tipoff
+    allowed: true
+  - name: roll_mean_20
+    source: mean of the previous 20 candidate-panel minute outcomes, zeros included
+    known_at: before this tipoff
+    allowed: true
+  - name: roll_median_10
+    source: median of the previous 10 candidate-panel minute outcomes
+    known_at: before this tipoff
+    allowed: true
+  - name: roll_std_10
+    source: standard deviation of the previous 10 candidate-panel minute outcomes
+    known_at: before this tipoff
+    allowed: true
+  - name: minutes_trend
+    source: roll_mean_5 minus roll_mean_20
+    known_at: before this tipoff
+    allowed: true
+  - name: prev_starter
+    source: box start_position of the player's previous appearance
+    known_at: after that appearance's game, before this tipoff
+    allowed: true
+  - name: starting
+    source: confirmed five; historical rows use the five non-blank start_position values
+    known_at: lineup confirmation. A live bet fills this from the confirmed five, not from the box.
+    allowed: true
+  - name: starter_rate_l10
+    source: share of the previous 10 appearances with a non-blank start_position
+    known_at: before this tipoff
+    allowed: true
+  - name: days_rest
+    source: days since this player's previous candidate game, capped at 7
+    known_at: schedule plus the previous game's date
+    allowed: true
+  - name: team_days_rest
+    source: days since this team's previous game, capped at 7
+    known_at: schedule release
+    allowed: true
+  - name: is_b2b
+    source: team played yesterday (uncapped rest of 1 day or less)
+    known_at: schedule release
+    allowed: true
+  - name: is_home
+    source: team matchup text contains "vs"
+    known_at: schedule release
+    allowed: true
+  - name: starter_rank
+    source: prior starts, then prior minutes, ranked inside the team-game
+    known_at: before tipoff, from earlier games only
+    allowed: true
+  - name: start_rate_10
+    source: share of the previous 10 appearances with a non-blank start_position
+    known_at: before this tipoff
+    allowed: true
+  - name: season_start_rate
+    source: share of earlier appearances this season with a non-blank start_position
+    known_at: before this tipoff
+    allowed: true
+  - name: min_avg_lN
+    source: mean minutes in prior appearances over the starter lookback
+    known_at: before this tipoff
+    allowed: true
+  - name: min_lag_1
+    source: minutes in the player's previous appearance
+    known_at: after that appearance, before this tipoff
+    allowed: true
+  - name: min_ewm_hl_10
+    source: exponentially weighted prior minutes, half-life 10 appearances
+    known_at: before this tipoff
+    allowed: true
+  - name: player_days_since_appearance
+    source: days since the player's previous appearance
+    known_at: schedule plus the previous appearance date
+    allowed: true
+  - name: player_appearances_prev_7d
+    source: appearances by this player in the previous 7 days
+    known_at: before this tipoff
+    allowed: true
+  - name: min_p80_10
+    source: 80th percentile of the previous 10 appearance minute totals
+    known_at: before this tipoff
+    allowed: true
+  - name: min_p80_minus_p20_10
+    source: previous-10 appearance minute p80 minus p20
+    known_at: before this tipoff
+    allowed: true
+  - name: abs_spread
+    source: absolute value of box player_team_spread
+    known_at: market line; the repo does not store a snapshot timestamp
+    allowed: true
+  - name: game_total
+    source: box game_total
+    known_at: market total; the repo does not store a snapshot timestamp
+    allowed: true
+  - name: spread_missing
+    source: indicator that player_team_spread is missing
+    known_at: same as abs_spread
+    allowed: true
+  - name: foul_rate_l10
+    source: personal fouls per minute over the previous 10 appearances
+    known_at: after the previous appearance, before this tipoff
+    allowed: true
+  - name: foul_rate_season
+    source: personal fouls per minute over earlier appearances in the same season
+    known_at: before this tipoff; blank until the player's second game of the season
+    allowed: true
+  - name: vacated_minutes_last
+    source: sum of prior 10-game minute means for rotation teammates who logged 0 in the previous team game
+    known_at: after the previous team game, before this tipoff
+    allowed: true
+  - name: teammates_out_last
+    source: count of those rotation teammates
+    known_at: after the previous team game, before this tipoff
+    allowed: true
+  - name: played_rate_l10
+    source: share of the previous 10 candidate games with minutes above 0
+    known_at: before this tipoff
+    allowed: true
+  - name: short_threshold
+    source: half the prior 10-game median minutes, clipped to [8, 16], else 12
+    known_at: before this tipoff
+    allowed: true
+  - name: start_position
+    source: target-game box start_position
+    known_at: not available as a historical pregame field; Rotowire snapshots start 2026-10-25
+    allowed: false
+  - name: minutes
+    source: target-game box minutes
+    known_at: after the game
+    allowed: false
+  - name: pf
+    source: target-game personal fouls
+    known_at: during or after the game
+    allowed: false
+  - name: plus_minus
+    source: target-game box plus_minus
+    known_at: after the game
+    allowed: false
+  - name: wl
+    source: target-game win/loss
+    known_at: after the game
+    allowed: false
+  - name: tonight_inactive_list
+    source: not present in the repo
+    known_at: unavailable for historical games
+    allowed: false
+  - name: starter_min_missing_teammates
+    source: minutes of teammates who did not play tonight
+    known_at: after who played tonight is known
+    allowed: false
+  - name: total_stars_active
+    source: count of top starter ranks with minutes tonight
+    known_at: after who played tonight is known
+    allowed: false
+  - name: main_starters_out
+    source: count of usual starters who did not play tonight
+    known_at: after who played tonight is known
+    allowed: false

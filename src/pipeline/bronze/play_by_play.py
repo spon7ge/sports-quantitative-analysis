@@ -2,7 +2,7 @@
 
 Reads unique ``game_id`` values from
 ``data/silver/<league>/<season>/*/player_gamelogs.parquet`` and writes
-PlayByPlayV3 rows to ``data/PlayByPlay/s{end}_pbp.parquet``. A rerun
+PlayByPlayV3 rows to ``data/PlayByPlay/raw/s{end}_pbp.parquet``. A rerun
 skips game IDs already present in that file.
 
 Run from the repo root:
@@ -27,6 +27,7 @@ from .retry import call_with_retry
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_OUTPUT_DIR = "data/PlayByPlay/raw"
 _SEASON = re.compile(r"^(?P<start>\d{4})-(?P<end>\d{2})$")
 _GAME_ID = re.compile(r"^\d{1,10}$")
 
@@ -133,7 +134,7 @@ def fetch_season_play_by_play(
     season: str = "2026-27",
     *,
     silver_dir: str | Path = "data/silver",
-    output_dir: str | Path = "data/PlayByPlay",
+    output_dir: str | Path = DEFAULT_OUTPUT_DIR,
     league: str = "nba",
     delay_seconds: float = 1.0,
     request: PlayByPlayRequest | None = None,
@@ -261,7 +262,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--season", default="2026-27")
     parser.add_argument("--league", default="nba")
     parser.add_argument("--silver-dir", default="data/silver")
-    parser.add_argument("--output-dir", default="data/PlayByPlay")
+    parser.add_argument("--output-dir", default=DEFAULT_OUTPUT_DIR)
     parser.add_argument(
         "--delay",
         type=float,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
-from src.pregame_roster import rotation_inputs
+from src.pregame_roster import name_key, rotation_inputs
 
 PULLED_AT = "2026-11-25T15:30:00-08:00"
 
@@ -155,6 +155,83 @@ def test_pull_time_must_carry_a_timezone():
             _history(),
             team_id=1,
             pulled_at="2026-11-25T15:30:00",
+            as_of="2026-11-25",
+        )
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("Derrick Jones", "Derrick Jones Jr."),
+        ("Derrick Jones", "Derrick Jones Jr"),
+        ("Jaren Jackson", "Jaren Jackson Jr."),
+        ("Jimmy Butler", "Jimmy Butler III"),
+        ("Robert Williams", "Robert Williams III"),
+        ("Gary Payton", "Gary Payton II"),
+        ("Wendell Carter", "Wendell Carter Sr."),
+    ],
+)
+def test_generational_suffixes_share_a_name_key(left: str, right: str):
+    assert name_key(left) == name_key(right)
+    assert "jr" not in name_key(right).split()
+    assert name_key(right) == " ".join(name_key(left).split())
+
+
+def test_suffix_is_not_stripped_from_the_front_of_a_name():
+    assert name_key("Jrue Holiday") == "jrue holiday"
+    assert name_key("VJ Edgecombe") == "vj edgecombe"
+
+
+def test_rotowire_name_without_suffix_matches_the_box_score_jr():
+    history = _history()
+    history.loc[history["player_id"].eq(5), "player_name"] = "Derrick Jones Jr."
+    side = _side()
+    side["lineup"][4] = {"name": "Derrick Jones", "position": "C"}
+    roster = rotation_inputs(
+        side, history, team_id=1, pulled_at=PULLED_AT, as_of="2026-11-25"
+    )
+    assert roster["starting_five"][-1] == 5
+
+
+def test_out_suffix_still_scratches_the_box_score_name():
+    history = _history()
+    history.loc[history["player_id"].eq(2), "player_name"] = "Joel Embiid III"
+    roster = rotation_inputs(
+        _side(),
+        history,
+        team_id=1,
+        pulled_at=PULLED_AT,
+        as_of="2026-11-25",
+    )
+    assert 2 not in roster["available_player_ids"]
+    assert roster["scratches"][0]["player_id"] == 2
+
+
+def test_two_players_who_collapse_to_one_suffix_key_are_rejected():
+    history = _history()
+    history = pd.concat(
+        [
+            history,
+            pd.DataFrame(
+                [
+                    {
+                        "player_id": 11,
+                        "player_name": "Jabari Walker Jr.",
+                        "team_id": 1,
+                        "game_date": "2026-11-22",
+                        "minutes": 18.0,
+                    }
+                ]
+            ),
+        ],
+        ignore_index=True,
+    )
+    with pytest.raises(ValueError, match="two player ids"):
+        rotation_inputs(
+            _side(),
+            history,
+            team_id=1,
+            pulled_at=PULLED_AT,
             as_of="2026-11-25",
         )
 

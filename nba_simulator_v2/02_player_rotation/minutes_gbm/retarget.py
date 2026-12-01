@@ -17,7 +17,7 @@ import copy
 
 import numpy as np
 import pandas as pd
-from minutes_gbm.config import MODEL_VERSION
+from minutes_gbm.config import COACH_ROTATION_SIZE, MODEL_VERSION
 from minutes_gbm.evaluate import Q_COLUMNS
 from src.simulate import lineup_changes, schedule_spells, validate_schedule
 
@@ -34,6 +34,45 @@ def quantile_draw(quantiles: np.ndarray, u: np.ndarray, cap: float = 48.0) -> np
     grid = np.maximum.accumulate(np.column_stack([low, quantiles, np.maximum(high, quantiles[:, 4])]), axis=1)
     grid = np.clip(grid, 0.0, cap)
     return np.array([np.interp(value, KNOTS, row) for value, row in zip(np.asarray(u, dtype=float), grid, strict=True)])
+
+
+def coach_rotation(
+    minutes: dict[int, float],
+    starters,
+    size: int = COACH_ROTATION_SIZE,
+) -> dict[int, float]:
+    """Zero everyone outside the starters and the highest remaining targets.
+
+    The box-score median is 10 players at 5 or more minutes, and that count
+    barely moves with the pregame spread. A starter is kept even when a bench
+    player has a higher target. Ties on the bench keep the smaller player id.
+    A list of `size` or fewer players is returned unchanged.
+    """
+    if size < 5:
+        raise ValueError(f"rotation size must cover the five starters, got {size}")
+    starter_ids = [int(player) for player in starters]
+    if len(starter_ids) != 5 or len(set(starter_ids)) != 5:
+        raise ValueError(
+            f"starters must be exactly five distinct player ids, got {starter_ids}"
+        )
+    cleaned: dict[int, float] = {}
+    for player, value in minutes.items():
+        player_id = int(player)
+        amount = float(value)
+        if not np.isfinite(amount):
+            raise ValueError(f"minutes for player {player_id} are not finite")
+        cleaned[player_id] = max(0.0, amount)
+    missing = [player for player in starter_ids if player not in cleaned]
+    if missing:
+        raise ValueError(f"starters missing from the minute targets: {missing}")
+    if len(cleaned) <= size:
+        return cleaned
+    bench = sorted(
+        (player for player in cleaned if player not in set(starter_ids)),
+        key=lambda player: (-cleaned[player], player),
+    )
+    keep = set(starter_ids) | set(bench[: size - 5])
+    return {player: cleaned[player] if player in keep else 0.0 for player in cleaned}
 
 
 def team_targets(minutes: dict[int, float], total_seconds: float, cap_seconds: float) -> dict[int, int]:
@@ -171,7 +210,13 @@ def retarget_rotation(record: dict, quantile_rows: pd.DataFrame, random_state=No
     rng = np.random.default_rng(random_state)
     u = rng.uniform(size=len(available)) if mode == "draw" else np.full(len(available), 0.5)
     drawn = quantile_draw(table.loc[available, list(Q_COLUMNS)].to_numpy(dtype=float), u, cap=game_seconds / 60.0)
-    targets = team_targets(dict(zip(available, drawn, strict=True)), total_seconds=5 * game_seconds, cap_seconds=game_seconds)
+    drawn_map = dict(zip(available, (float(value) for value in drawn), strict=True))
+    if "starting_five" not in record:
+        raise ValueError("rotation record has no starting_five")
+    kept = coach_rotation(drawn_map, record["starting_five"])
+    targets = team_targets(
+        kept, total_seconds=5 * game_seconds, cap_seconds=game_seconds
+    )
     edited, residual = retarget_segments(segments, targets)
     validate_schedule(edited, available, int(record.get("n_overtime_periods") or 0))
     seconds = _seconds_cs(edited)
@@ -185,6 +230,12 @@ def retarget_rotation(record: dict, quantile_rows: pd.DataFrame, random_state=No
         "model_version": MODEL_VERSION,
         "mode": mode,
         "random_state": random_state,
+        "coach_rotation_size": COACH_ROTATION_SIZE,
+        "coach_cut": sorted(
+            player
+            for player, value in kept.items()
+            if value == 0.0 and drawn_map[player] > 0.0
+        ),
         "target_minutes": {player: targets[player] / 6000 for player in available},
         "template_minutes": dict(record.get("minutes") or {}),
         "max_abs_residual_s": residual,

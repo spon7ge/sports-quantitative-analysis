@@ -1,0 +1,42 @@
+# Diversified prop portfolio. Every value is a declared default.
+# Edit this file to change a run. The selector prints the values it used.
+# Stakes are fractions of bankroll. This file does not place a bet.
+
+book: pinnacle
+bankroll: null
+stake_increment: null
+max_price_age_min: 15
+w: 0.5
+z: 2
+min_ev_lcb: 0.02
+max_abs_corr: 0.10
+reject_positive_only: false
+max_per_player: 1
+max_per_game: 2
+max_per_team: 2
+max_stat_share: 0.4
+max_side_share: 0.7
+kelly_frac: 0.25
+max_stake: 0.01
+max_total_stake: 0.08
+dd_halve: 0.15
+dd_stop: 0.25
+clv_window: 200
+calib_max: 0.05
+calib_min_n: 500
+n_days: 150
+dd_season_limit: 0.20
+side_bias_delta: 0.03
+n_model_samples: 20000
+n_season_paths: 20000
+seed: 0
+n_picks: 10
+log_path: nba_simulator_v2/05_team_line_log/team_closing_lines.sqlite
+props_dir: data/props/pinnacle/nba
+draws_path: null
+stage4_path: null
+availability_path: null
+output_dir: nba_simulator_v2/05_evaluation/reports
+roster_path: nba_simulator_v2/02_player_rotation/artifacts/tables/player_games.parquet
+line_source: pinnacle
+draw_source: stage4

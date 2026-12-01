@@ -41,6 +41,11 @@ WOWY_SHRINK_GAMES = 5.0
 PAIR_PRIOR_SECONDS = 600.0
 PAIR_HALF_LIFE_GAMES = 40.0
 
+# Coach rotation. Box scores for 2024-25 through 2026-27 (5,492 team-games) have a
+# median of 10 players at 5 or more minutes in every pregame-spread band. Declared,
+# not fit. The five starters stay. The next five are the highest remaining targets.
+COACH_ROTATION_SIZE = 10
+
 # Garbage time (#2): fourth quarter at 20+, or 15+ with five minutes or less left.
 # Overtime is never garbage time. Declared, not fit.
 GARBAGE_MARGIN = 20

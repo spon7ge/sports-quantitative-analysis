@@ -1,0 +1,18 @@
+# Stage 0 priors. Do not treat these as fitted standard deviations.
+# refit_sds.py may replace margin_sd and total_sd only when --write is passed
+# and the Stage 5 log has at least 1000 settled Pinnacle games.
+# Rotowire closes are a different line source and are not used here.
+devig_method: proportional
+snapshot_rule: latest_at_or_before_decision
+margin_sd: 12.5
+total_sd: 18
+tempo_scale: 1.0
+home_shock_scale: 1.0
+away_shock_scale: 1.0
+# Integer spreads can push. This stage allocates no probability to that push.
+two_way_no_push: true
+# When no Pinnacle row is at or before the decision time, use the latest
+# Rotowire row instead and label it rotowire. "none" keeps Pinnacle only.
+fallback_book: rotowire
+# Stage 5 has not created this sqlite yet. A missing file is expected.
+team_line_log: nba_simulator_v2/05_team_line_log/team_closing_lines.sqlite
