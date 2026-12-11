@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
-import json
 import sys
 import unicodedata
 from dataclasses import asdict, dataclass
@@ -799,8 +798,10 @@ def _latest_payload(directory: Path, pattern: str, decision: datetime):
     best = None
     if not directory.is_dir():
         raise FileNotFoundError(f"no snapshot directory {directory}")
-    for path in sorted(directory.glob(pattern)):
-        payload = json.loads(path.read_text(encoding="utf-8"))
+    from src.scrapers.snapshot_io import read_snapshot, snapshot_paths
+
+    for path in snapshot_paths(directory, pattern):
+        payload = read_snapshot(path)
         fetched = _utc(payload.get("fetched_at"), path.name)
         if fetched <= decision and (best is None or fetched > best[0]):
             best = (fetched, path, payload)

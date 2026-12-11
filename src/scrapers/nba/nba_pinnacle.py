@@ -141,15 +141,18 @@ def _pinnacle_output_filename(
         d = now.replace(tzinfo=dt.timezone.utc).astimezone(_PINNACLE_OUTPUT_TZ)
     else:
         d = now.astimezone(_PINNACLE_OUTPUT_TZ)
-    return d.strftime(f"pinnacle_{league}_%Y-%m-%d_%H%M%S_{kind}.json")
+    return d.strftime(f"pinnacle_{league}_%Y-%m-%d_%H%M%S_{kind}.parquet")
 
 
 def _pinnacle_team_output_path(props_path: str) -> str:
-    """Derive team JSON path from the props output path."""
-    if props_path.endswith("_props.json"):
-        return props_path[: -len("_props.json")] + "_team.json"
-    base, ext = os.path.splitext(props_path)
-    return f"{base}_team{ext or '.json'}"
+    """Derive the team Parquet path from the props output path."""
+    from src.scrapers.snapshot_io import parquet_path
+
+    path = str(parquet_path(props_path))
+    if path.endswith("_props.parquet"):
+        return path[: -len("_props.parquet")] + "_team.parquet"
+    base, ext = os.path.splitext(path)
+    return f"{base}_team{ext or '.parquet'}"
 
 
 def _pinnacle_props_payload(base: dict[str, Any], games: list[dict[str, Any]]) -> dict[str, Any]:
@@ -166,7 +169,7 @@ def _insert_league_suffix(path: str, league: str) -> str:
     """out.json -> out_nba.json (used when PINNACLE_OUTPUT is a fixed file and multiple
     leagues are being scraped in the same invocation, so they don't overwrite each other)."""
     base, ext = os.path.splitext(path)
-    ext = ext or ".json"
+    ext = ".parquet" if ext.lower() in ("", ".json") else ext
     return f"{base}_{league}{ext}"
 
 
@@ -446,12 +449,15 @@ class PinnacleScraper:
                     expanded.rstrip("/\\"),
                     _pinnacle_output_filename(league, kind="props"),
                 )
-            elif expanded.lower().endswith(".json"):
-                self.output_path = (
+            elif expanded.lower().endswith((".json", ".parquet")):
+                from src.scrapers.snapshot_io import parquet_path
+
+                chosen = (
                     _insert_league_suffix(expanded, league)
                     if multi_league_run
                     else expanded
                 )
+                self.output_path = str(parquet_path(chosen))
             else:
                 self.output_path = os.path.join(expanded, _pinnacle_output_filename(league, kind="props"))
         elif out_dir:
@@ -1265,10 +1271,10 @@ class PinnacleScraper:
         if out_dir and not os.path.exists(out_dir):
             os.makedirs(out_dir, exist_ok=True)
 
-        with open(props_path, "w", encoding="utf-8") as f:
-            json.dump(props_payload, f, indent=2, ensure_ascii=False)
-        with open(team_path, "w", encoding="utf-8") as f:
-            json.dump(team_payload, f, indent=2, ensure_ascii=False)
+        from src.scrapers.snapshot_io import write_snapshot
+
+        props_path = str(write_snapshot(props_path, props_payload))
+        team_path = str(write_snapshot(team_path, team_payload))
 
         scraped_at = dt.datetime.now(dt.timezone.utc)
         db_ok = True
@@ -1284,7 +1290,7 @@ class PinnacleScraper:
                 scraped_at=scraped_at,
             )
             logger.info(
-                "Supabase odds.nba_pinnacle upserted %s rows (%s)",
+                "Supabase odds.player_props upserted %s rows (%s)",
                 n_props_db,
                 self.league,
             )
@@ -1294,7 +1300,7 @@ class PinnacleScraper:
                 scraped_at=scraped_at,
             )
             logger.info(
-                "Supabase odds.nba_pinnacle_team upserted %s rows (%s)",
+                "Supabase odds.team_lines upserted %s rows (%s)",
                 n_team_db,
                 self.league,
             )

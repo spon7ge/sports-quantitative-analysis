@@ -7,7 +7,6 @@ Usage:
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 import traceback
@@ -22,14 +21,14 @@ from src.scrapers.nba.nba_lineups import NBADailyLineups
 from src.scrapers.nba.paths import ensure_repo_on_path
 
 OUTPUT_TZ = ZoneInfo("America/Los_Angeles")
-_SNAPSHOT_NAME = re.compile(r"rotowire_nba_\d{4}-\d{2}-\d{2}_\d{6}\.json$")
+_SNAPSHOT_NAME = re.compile(r"rotowire_nba_\d{4}-\d{2}-\d{2}_\d{6}\.(?:json|parquet)$")
 
 
 def snapshot_filename(moment: datetime) -> str:
     if moment.tzinfo is None:
         raise ValueError("moment must be timezone-aware")
     pacific = moment.astimezone(OUTPUT_TZ)
-    return pacific.strftime("rotowire_nba_%Y-%m-%d_%H%M%S.json")
+    return pacific.strftime("rotowire_nba_%Y-%m-%d_%H%M%S.parquet")
 
 
 def fetched_at_text(moment: datetime) -> str:
@@ -44,20 +43,10 @@ def output_directory(root: Path | None = None) -> Path:
 
 
 def write_snapshot(payload: dict, directory: Path, moment: datetime) -> Path:
+    from src.scrapers.snapshot_io import write_snapshot as write_parquet_snapshot
+
     directory.mkdir(parents=True, exist_ok=True)
-    filename = snapshot_filename(moment)
-    final = directory / filename
-    temporary = directory / f".{filename}.tmp"
-    try:
-        temporary.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(temporary, final)
-    except Exception:
-        temporary.unlink(missing_ok=True)
-        raise
-    return final
+    return write_parquet_snapshot(directory / snapshot_filename(moment), payload)
 
 
 def run(
@@ -111,12 +100,14 @@ def write_lineup_closing_files(
         games = _closing_games(by_date[day])
         if not games:
             continue
-        path = out_dir / f"rotowire_nba_lineup_closing_{day.isoformat()}.json"
-        path.write_text(
-            json.dumps(_lineup_day_payload(day, games), indent=2) + "\n",
-            encoding="utf-8",
+        from src.scrapers.snapshot_io import write_snapshot as write_parquet_snapshot
+
+        written.append(
+            write_parquet_snapshot(
+                out_dir / f"rotowire_nba_lineup_closing_{day.isoformat()}.parquet",
+                _lineup_day_payload(day, games),
+            )
         )
-        written.append(path)
     return written
 
 
@@ -125,7 +116,7 @@ def _lineups_by_date(
 ) -> dict[date, dict[tuple[str, str], dict[str, list[_PostedLineup]]]]:
     paths = sorted(
         path
-        for path in folder.glob("*.json")
+        for path in (*folder.glob("*.json"), *folder.glob("*.parquet"))
         if path.is_file() and _SNAPSHOT_NAME.search(path.name)
     )
     if not paths:
@@ -163,13 +154,12 @@ def _lineups_by_date(
 
 
 def _read_snapshot(path: Path) -> dict:
+    from src.scrapers.snapshot_io import read_snapshot
+
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{path.name} is not valid JSON") from exc
-    if not isinstance(payload, dict):
-        raise ValueError(f"{path.name} must be a JSON object")
-    return payload
+        return read_snapshot(path)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path.name} is not a readable snapshot") from exc
 
 
 def _fetched_at(raw: object, *, source: str) -> datetime:

@@ -9,7 +9,7 @@ Install for better success rate:
     pip install playwright && playwright install chromium
 
 Optional environment variables:
-    PRIZEPICKS_OUTPUT: Override default output path (must end in .json)
+    PRIZEPICKS_OUTPUT: Override default output path (must end in .parquet)
     PRIZEPICKS_COOKIE: Browser session cookie (from DevTools)
     PRIZEPICKS_COOKIE_FILE: Path to file containing cookie (default: an auto-managed
                              file under data/props/prizepicks/ — see below)
@@ -260,21 +260,23 @@ def resolve_output_path(
     """
     env_path = os.environ.get("PRIZEPICKS_OUTPUT", "").strip()
 
-    if env_path and env_path.lower().endswith(".json"):
+    if env_path and env_path.lower().endswith((".json", ".parquet")):
         expanded = os.path.expanduser(env_path)
         if not expanded.endswith(("/", "\\")) and not os.path.isdir(expanded):
-            # When saving per-league under an explicit path, insert slug before .json
             if league:
                 root, ext = os.path.splitext(expanded)
                 slug = league_slug(league)
                 if not root.lower().endswith(f"_{slug}"):
                     expanded = f"{root}_{slug}{ext}"
+            from src.scrapers.snapshot_io import parquet_path
+
+            expanded = str(parquet_path(expanded))
             logger.info(f"Using PRIZEPICKS_OUTPUT: {expanded}")
             return expanded
 
     stamp = when or datetime.now(_OUTPUT_TZ)
     slug = league_slug(league) if league else "mixed"
-    filename = stamp.strftime(f"prizepicks_{slug}_%Y-%m-%d_%H%M%S.json")
+    filename = stamp.strftime(f"prizepicks_{slug}_%Y-%m-%d_%H%M%S.parquet")
     path = os.path.join(_DEFAULT_OUTPUT_DIR, slug, filename)
 
     logger.info(f"Using default output path: {path}")
@@ -1492,8 +1494,9 @@ def save_projections(
     )
 
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(export.to_dict(), f, ensure_ascii=False, indent=2)
+        from src.scrapers.snapshot_io import write_snapshot
+
+        path = str(write_snapshot(path, export.to_dict()))
         logger.info(f"✓ Saved successfully to {path}")
     except IOError as e:
         logger.error(f"Failed to write file: {e}")
@@ -1513,9 +1516,14 @@ def load_projections_from_file(path: str) -> list[Projection]:
     logger.info(f"Loading projections from: {path}")
 
     try:
-        with open(path, encoding="utf-8") as f:
-            obj = json.load(f)
-    except (IOError, json.JSONDecodeError) as e:
+        if str(path).lower().endswith(".parquet"):
+            from src.scrapers.snapshot_io import read_snapshot
+
+            obj = read_snapshot(path)
+        else:
+            with open(path, encoding="utf-8") as f:
+                obj = json.load(f)
+    except (OSError, json.JSONDecodeError, ValueError) as e:
         logger.error(f"Failed to load file: {e}")
         raise
 
@@ -1627,7 +1635,7 @@ class PrizePicks_Scraper:
                     scraped_at=scraped_at,
                 )
                 logger.info(
-                    f"Supabase odds.nba_prizepicks upserted {n} rows ({league_name})"
+                    f"Supabase odds.player_props upserted {n} rows ({league_name})"
                 )
             except Exception as e:
                 logger.error(f"Supabase prizepicks load failed (JSON kept): {e}")

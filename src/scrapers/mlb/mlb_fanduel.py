@@ -11,7 +11,7 @@ Usage:
 
 Environment variables:
 
-    FANDUEL_OUTPUT: Override default output path (must end in .json);
+    FANDUEL_OUTPUT: Override default output path (must end in .parquet);
                     sport slug is appended when saving multiple leagues
     FANDUEL_REGION: Sportsbook region subdomain, e.g. ny, nj, pa (default: ny)
     FANDUEL_MAX_EVENTS: Only scrape the first N events (handy while debugging)
@@ -317,9 +317,9 @@ def _maybe_dump(payload: dict[str, Any], name: str) -> None:
         return
     raw_dir = os.path.join(_DEFAULT_OUTPUT_DIR, "raw")
     os.makedirs(raw_dir, exist_ok=True)
-    path = os.path.join(raw_dir, f"{name}.json")
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
+    from src.scrapers.snapshot_io import write_snapshot
+
+    path = str(write_snapshot(os.path.join(raw_dir, name), payload))
     logger.debug(f"Dumped raw payload: {path}")
 
 def american_to_decimal(american: int) -> float | None:
@@ -832,18 +832,21 @@ def resolve_output_path(sport: str) -> str:
     env_path = os.environ.get("FANDUEL_OUTPUT", "").strip()
     sport_slug = sport.strip().lower() or "unknown"
 
-    if env_path and env_path.lower().endswith(".json"):
+    if env_path and env_path.lower().endswith((".json", ".parquet")):
         expanded = os.path.expanduser(env_path)
         if not expanded.endswith(("/", "\\")) and not os.path.isdir(expanded):
             # When env points at a single file and we have multiple sports, stamp sport in.
             root, ext = os.path.splitext(expanded)
             if sport_slug not in os.path.basename(root).lower():
                 expanded = f"{root}_{sport_slug}{ext}"
+            from src.scrapers.snapshot_io import parquet_path
+
+            expanded = str(parquet_path(expanded))
             logger.info(f"Using FANDUEL_OUTPUT: {expanded}")
             return expanded
 
     now = datetime.now(_OUTPUT_TZ)
-    filename = now.strftime(f"fanduel_{sport_slug}_%Y-%m-%d_%H%M%S.json")
+    filename = now.strftime(f"fanduel_{sport_slug}_%Y-%m-%d_%H%M%S.parquet")
     path = os.path.join(_BOOK_DIR, sport_slug, filename)
     logger.info(f"Using default output path: {path}")
     return path
@@ -882,8 +885,9 @@ def save_picks(picks: list[Pick], path: str) -> None:
     export = ExportData(picks=pick_dicts)
 
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(export.to_dict(), f, ensure_ascii=False, indent=2)
+        from src.scrapers.snapshot_io import write_snapshot
+
+        path = str(write_snapshot(path, export.to_dict()))
         logger.info(f"✓ Saved successfully to {path}")
     except IOError as e:
         logger.error(f"Failed to write file: {e}")
@@ -905,7 +909,7 @@ class FanDuelScraper:
         logger.info("Initialization complete")
 
     def _load_sport_to_supabase(self, sport: str, sport_picks: list[Pick]) -> None:
-        """Upsert one sport batch to odds.mlb_fanduel; JSON save is already done."""
+        """Upsert one sport batch to odds.player_props; JSON save is already done."""
         league = sport_to_league(sport)
         if league is None:
             logger.info(f"Skipping Supabase load for unmapped sport {sport!r}")
@@ -918,7 +922,7 @@ class FanDuelScraper:
                 league=league,
                 scraped_at=self.scraped_at,
             )
-            logger.info(f"Supabase odds.mlb_fanduel upserted {n} rows ({sport})")
+            logger.info(f"Supabase odds.player_props upserted {n} rows ({sport})")
         except Exception as e:
             logger.error(f"Supabase fanduel load failed (JSON kept): {e}")
 

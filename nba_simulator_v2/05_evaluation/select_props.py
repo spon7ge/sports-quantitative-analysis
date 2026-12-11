@@ -1534,8 +1534,10 @@ def _latest_book_file(folder: Path, pattern: str, decision_ts):
         raise FileNotFoundError(f"no scrape folder {folder}")
     decision = _utc(decision_ts, "decision_ts")
     best = None
-    for path in sorted(folder.glob(pattern)):
-        payload = json.loads(path.read_text(encoding="utf-8"))
+    from src.scrapers.snapshot_io import read_snapshot, snapshot_paths
+
+    for path in snapshot_paths(folder, pattern):
+        payload = read_snapshot(path)
         fetched = _utc(payload.get("fetched_at"), "fetched_at")
         if fetched <= decision and (best is None or fetched > best[0]):
             best = (fetched, path, payload)
@@ -1717,8 +1719,10 @@ def _latest_props_file(props_dir: str, slate_date: str, decision_ts):
     folder = Path(props_dir)
     decision = _utc(decision_ts, "decision_ts")
     best = None
-    for path in sorted(folder.glob(f"pinnacle_nba_{slate_date}_*_props.json")):
-        payload = json.loads(path.read_text(encoding="utf-8"))
+    from src.scrapers.snapshot_io import read_snapshot, snapshot_paths
+
+    for path in snapshot_paths(folder, f"pinnacle_nba_{slate_date}_*_props.json"):
+        payload = read_snapshot(path)
         fetched = _utc(payload.get("fetched_at"), "fetched_at")
         if fetched <= decision and (best is None or fetched > best[0]):
             best = (fetched, path, payload)

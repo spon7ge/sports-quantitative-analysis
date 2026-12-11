@@ -1290,9 +1290,11 @@ def _no_drift(process: ProcessNoise) -> bool:
 
 def load_closing_directory(directory: Path, book: str) -> pd.DataFrame:
     """Long quotes from ``*_nba_closing_*.json`` written by the closing rule."""
+    from src.scrapers.snapshot_io import read_snapshot, snapshot_paths
+
     rows: list[dict] = []
-    for path in sorted(Path(directory).glob("*_nba_closing_*.json")):
-        payload = json.loads(path.read_text())
+    for path in snapshot_paths(Path(directory), "*_nba_closing_*.json"):
+        payload = read_snapshot(path)
         if not isinstance(payload, dict) or "date" not in payload:
             raise ValueError(f"{path.name} is not a closing file")
         slate = pd.Timestamp(payload["date"]).normalize()

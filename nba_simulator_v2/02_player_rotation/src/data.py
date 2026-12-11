@@ -226,12 +226,16 @@ def audit_sources(events: pd.DataFrame, box: pd.DataFrame, config: L3Config) -> 
 def audit_lineup_feed(config: L3Config) -> dict[str, object]:
     """The only timestamped starter/availability source in the repository."""
     directory = config.lineup_feed_dir
-    files = sorted(directory.glob("rotowire_nba_*.json")) if directory.exists() else []
+    from src.scrapers.snapshot_io import snapshot_paths
+
+    files = snapshot_paths(directory, "rotowire_nba_*.json") if directory.exists() else []
     if not files:
         return {"present": False}
     fetched = []
     for path in (files[0], files[-1]):
-        payload = json.loads(path.read_text())
+        from src.scrapers.snapshot_io import read_snapshot
+
+        payload = read_snapshot(path)
         fetched.append(payload.get("fetched_at"))
     return {
         "present": True,

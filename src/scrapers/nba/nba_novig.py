@@ -3,7 +3,7 @@
 Hasura rejects ad-hoc queries (`query is not allowed`). Event IDs come from
 `GET /nbx/v1/trading/NBA/page`; markets use the website's EventMarkets_Query.
 
-After writing JSON snapshots, upserts to odds.nba_novig / odds.nba_novig_team
+After writing Parquet snapshots, upserts to odds.player_props / odds.team_lines
 unless NOVIG_SKIP_DB is set.
 """
 
@@ -505,14 +505,17 @@ def output_filename(league: str, now: datetime, *, kind: str) -> str:
     if kind not in ("props", "team"):
         raise ValueError(f"kind must be 'props' or 'team', got {kind!r}")
     stamp = now.astimezone(_OUTPUT_TZ).strftime("%Y-%m-%d_%H%M%S")
-    return f"novig_{league.strip().lower()}_{stamp}_{kind}.json"
+    return f"novig_{league.strip().lower()}_{stamp}_{kind}.parquet"
 
 
 def team_output_path(props_path: str) -> str:
-    if props_path.endswith("_props.json"):
-        return props_path[: -len("_props.json")] + "_team.json"
-    root, ext = os.path.splitext(props_path)
-    return f"{root}_team{ext or '.json'}"
+    from src.scrapers.snapshot_io import parquet_path
+
+    path = str(parquet_path(props_path))
+    if path.endswith("_props.parquet"):
+        return path[: -len("_props.parquet")] + "_team.parquet"
+    root, ext = os.path.splitext(path)
+    return f"{root}_team{ext or '.parquet'}"
 
 
 def resolve_props_output_path(*, now: datetime | None = None) -> str:
@@ -522,8 +525,10 @@ def resolve_props_output_path(*, now: datetime | None = None) -> str:
     name = output_filename("nba", when, kind="props")
     if env_file:
         expanded = os.path.expanduser(env_file)
-        if expanded.lower().endswith(".json") and not os.path.isdir(expanded):
-            return expanded
+        if expanded.lower().endswith((".json", ".parquet")) and not os.path.isdir(expanded):
+            from src.scrapers.snapshot_io import parquet_path
+
+            return str(parquet_path(expanded))
         os.makedirs(expanded, exist_ok=True)
         return os.path.join(expanded, name)
     base = env_dir or _DEFAULT_OUTPUT_DIR
@@ -1126,8 +1131,9 @@ def write_snapshots(
     team_path = team_output_path(props_path)
     for path, payload in ((props_path, props_payload), (team_path, team_payload)):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as output_file:
-            json.dump(payload, output_file, ensure_ascii=False, indent=2)
+        from src.scrapers.snapshot_io import write_snapshot
+
+        write_snapshot(path, payload)
     return props_path, team_path
 
 
@@ -1341,7 +1347,7 @@ def load_supabase_snapshots(
     props_path: str | None = None,
     team_path: str | None = None,
 ) -> tuple[bool, int]:
-    """Upsert snapshot games to odds.nba_novig / odds.nba_novig_team.
+    """Upsert snapshot games to odds.player_props / odds.team_lines.
 
     Returns ``(ok, rows_upserted)``. Timeouts and other DB errors are failures —
     JSON may still have been written, but the run is not a successful load.

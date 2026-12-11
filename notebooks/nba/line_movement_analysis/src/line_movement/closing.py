@@ -5,9 +5,9 @@ When a game has a start time, the close is the last snapshot with
 Boards with no start time still use the next-fetch drop: the last listing
 followed, within one fetch, by a snapshot that no longer lists the player.
 
-Novig, ProphetX, and Pinnacle team closes read ``*_team.json``. FanDuel and
+Novig, ProphetX, and Pinnacle team closes read ``*_team.parquet``. FanDuel and
 DraftKings read ``game_lines`` in the main snapshot. PrizePicks and Underdog
-have no team board.
+have no team board. Closing files are Parquet.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ MAX_GAP = timedelta(minutes=22)
 def _snapshot_name(prefix: str, *, props: bool) -> re.Pattern[str]:
     suffix = "_props" if props else ""
     return re.compile(
-        rf"{prefix}_nba_\d{{4}}-\d{{2}}-\d{{2}}_\d{{6}}{suffix}\.json$"
+        rf"{prefix}_nba_\d{{4}}-\d{{2}}-\d{{2}}_\d{{6}}{suffix}\.(?:json|parquet)$"
     )
 
 
@@ -46,48 +46,48 @@ _BOOKS: dict[str, _Book] = {
         "PrizePicks",
         "projections",
         _snapshot_name("prizepicks", props=False),
-        "prizepicks_nba_closing_{date}.json",
+        "prizepicks_nba_closing_{date}.parquet",
     ),
     "underdog": _Book(
         "Underdog",
         "picks",
         _snapshot_name("underdog", props=False),
-        "underdog_nba_closing_{date}.json",
+        "underdog_nba_closing_{date}.parquet",
     ),
     "fanduel": _Book(
         "FanDuel",
         "picks",
         _snapshot_name("fanduel", props=False),
-        "fanduel_nba_closing_{date}.json",
+        "fanduel_nba_closing_{date}.parquet",
     ),
     "draftkings": _Book(
         "DraftKings",
         "picks",
         _snapshot_name("draftkings", props=False),
-        "draftkings_nba_closing_{date}.json",
+        "draftkings_nba_closing_{date}.parquet",
     ),
     "novig": _Book(
         "Novig",
         "games",
         _snapshot_name("novig", props=True),
-        "novig_nba_closing_{date}.json",
+        "novig_nba_closing_{date}.parquet",
     ),
     "prophetx": _Book(
         "ProphetX",
         "games",
         _snapshot_name("prophetx", props=True),
-        "prophetx_nba_closing_{date}.json",
+        "prophetx_nba_closing_{date}.parquet",
     ),
     "pinnacle": _Book(
         "Pinnacle",
         "games",
         _snapshot_name("pinnacle", props=True),
-        "pinnacle_nba_closing_{date}.json",
+        "pinnacle_nba_closing_{date}.parquet",
     ),
 }
 def _team_snapshot_name(prefix: str) -> re.Pattern[str]:
     return re.compile(
-        rf"{prefix}_nba_\d{{4}}-\d{{2}}-\d{{2}}_\d{{6}}_team\.json$"
+        rf"{prefix}_nba_\d{{4}}-\d{{2}}-\d{{2}}_\d{{6}}_team\.(?:json|parquet)$"
     )
 
 
@@ -108,31 +108,31 @@ _TEAM_BOOKS: dict[str, _TeamBook] = {
         "FanDuel",
         "game_lines",
         _snapshot_name("fanduel", props=False),
-        "fanduel_nba_team_closing_{date}.json",
+        "fanduel_nba_team_closing_{date}.parquet",
     ),
     "draftkings": _TeamBook(
         "DraftKings",
         "game_lines",
         _snapshot_name("draftkings", props=False),
-        "draftkings_nba_team_closing_{date}.json",
+        "draftkings_nba_team_closing_{date}.parquet",
     ),
     "novig": _TeamBook(
         "Novig",
         "team_games",
         _team_snapshot_name("novig"),
-        "novig_nba_team_closing_{date}.json",
+        "novig_nba_team_closing_{date}.parquet",
     ),
     "prophetx": _TeamBook(
         "ProphetX",
         "team_games",
         _team_snapshot_name("prophetx"),
-        "prophetx_nba_team_closing_{date}.json",
+        "prophetx_nba_team_closing_{date}.parquet",
     ),
     "pinnacle": _TeamBook(
         "Pinnacle",
         "team_games",
         _team_snapshot_name("pinnacle"),
-        "pinnacle_nba_team_closing_{date}.json",
+        "pinnacle_nba_team_closing_{date}.parquet",
     ),
 }
 _LEFT_OUT = (
@@ -365,9 +365,11 @@ def load_prizepicks_snapshots(folder: Path) -> list[Snapshot]:
 def load_book_snapshots(book: str, folder: Path) -> list[Snapshot]:
     """Load one book's NBA prop snapshots from ``folder``."""
     spec = _require_book(book)
+    from src.scrapers.snapshot_io import read_snapshot
+
     paths = sorted(
         path
-        for path in folder.glob("*.json")
+        for path in (*folder.glob("*.json"), *folder.glob("*.parquet"))
         if path.is_file() and spec.pattern.search(path.name)
     )
     if not paths:
@@ -375,11 +377,9 @@ def load_book_snapshots(book: str, folder: Path) -> list[Snapshot]:
     snapshots: list[Snapshot] = []
     for path in paths:
         try:
-            payload = json.loads(path.read_text())
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{path.name} is not valid JSON") from exc
-        if not isinstance(payload, dict):
-            raise ValueError(f"{path.name} must be a JSON object")
+            payload = read_snapshot(path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{path.name} is not a readable snapshot") from exc
         snapshots.append(
             _snapshot_from_payload(payload, source=path.name, kind=spec.kind)
         )
@@ -439,8 +439,9 @@ def write_closing_files(
             continue
         path = out_dir / spec.closing_name.format(date=day.isoformat())
         payload = _day_payload(day, rows, boards, max_gap, source=spec.source)
-        path.write_text(json.dumps(payload, indent=2) + "\n")
-        written.append(path)
+        from src.scrapers.snapshot_io import write_snapshot
+
+        written.append(write_snapshot(path, payload))
         logger.info(
             "wrote %s players=%s left_out=%s",
             path.name,
@@ -477,14 +478,14 @@ def write_team_closing_files(
         if not rows:
             continue
         path = out_dir / spec.closing_name.format(date=day.isoformat())
-        path.write_text(
-            json.dumps(
+        from src.scrapers.snapshot_io import write_snapshot
+
+        written.append(
+            write_snapshot(
+                path,
                 _team_day_payload(day, rows, boards, max_gap, source=spec.source),
-                indent=2,
             )
-            + "\n"
         )
-        written.append(path)
         logger.info("wrote %s games=%s", path.name, len(rows))
     return written
 
@@ -492,9 +493,11 @@ def write_team_closing_files(
 def load_team_snapshots(book: str, folder: Path) -> list[Snapshot]:
     """Load one book's NBA team snapshots from ``folder``."""
     spec = _require_team_book(book)
+    from src.scrapers.snapshot_io import read_snapshot
+
     paths = sorted(
         path
-        for path in folder.glob("*.json")
+        for path in (*folder.glob("*.json"), *folder.glob("*.parquet"))
         if path.is_file() and spec.pattern.search(path.name)
     )
     if not paths:
@@ -502,11 +505,9 @@ def load_team_snapshots(book: str, folder: Path) -> list[Snapshot]:
     snapshots: list[Snapshot] = []
     for path in paths:
         try:
-            payload = json.loads(path.read_text())
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{path.name} is not valid JSON") from exc
-        if not isinstance(payload, dict):
-            raise ValueError(f"{path.name} must be a JSON object")
+            payload = read_snapshot(path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{path.name} is not a readable snapshot") from exc
         snapshots.append(
             _snapshot_from_payload(payload, source=path.name, kind=spec.kind)
         )
@@ -521,21 +522,17 @@ def standard_closing_points(folder: Path, player: str) -> dict[str, float]:
     """
     if not player.strip():
         raise ValueError("player name is blank")
-    paths = sorted(
-        path
-        for path in folder.glob("prizepicks_nba_closing_*.json")
-        if path.is_file()
-    )
+    from src.scrapers.snapshot_io import read_snapshot, snapshot_paths
+
+    paths = snapshot_paths(folder, "prizepicks_nba_closing_*.json")
     if not paths:
         raise FileNotFoundError(f"no PrizePicks closing files in {folder}")
     lines: dict[str, float] = {}
     for path in paths:
         try:
-            payload = json.loads(path.read_text())
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"{path.name} is not valid JSON") from exc
-        if not isinstance(payload, dict):
-            raise ValueError(f"{path.name} must be a JSON object")
+            payload = read_snapshot(path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{path.name} is not a readable snapshot") from exc
         day = payload.get("date")
         if not isinstance(day, str) or not day.strip():
             raise ValueError(f"{path.name} is missing date")

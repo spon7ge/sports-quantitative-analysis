@@ -8,7 +8,7 @@ Usage:
     python underdog_scraper_mlb.py
 
 Environment variables:
-    UNDERDOG_OUTPUT: Override default output path (must end in .json);
+    UNDERDOG_OUTPUT: Override default output path (must end in .parquet);
                      sport slug is appended when saving multiple leagues
     UNDERDOG_URL: Override API endpoint
     LOG_LEVEL: Set logging level (DEBUG, INFO, WARNING, ERROR)
@@ -462,19 +462,21 @@ def resolve_output_path(sport: str) -> str:
     env_path = os.environ.get("UNDERDOG_OUTPUT", "").strip()
     sport_slug = sport.strip().lower() or "unknown"
 
-    if env_path and env_path.lower().endswith(".json"):
+    if env_path and env_path.lower().endswith((".json", ".parquet")):
         expanded = os.path.expanduser(env_path)
         if not expanded.endswith(("/", "\\")) and not os.path.isdir(expanded):
             # When env points at a single file and we have multiple sports, stamp sport in.
             root, ext = os.path.splitext(expanded)
             if sport_slug not in os.path.basename(root).lower():
                 expanded = f"{root}_{sport_slug}{ext}"
+            from src.scrapers.snapshot_io import parquet_path
+
+            expanded = str(parquet_path(expanded))
             logger.info(f"Using UNDERDOG_OUTPUT: {expanded}")
             return expanded
 
-    # Default path: underdog_mlb_YYYY-MM-DD_HHMMSS.json
     now = datetime.now(_OUTPUT_TZ)
-    filename = now.strftime(f"underdog_{sport_slug}_%Y-%m-%d_%H%M%S.json")
+    filename = now.strftime(f"underdog_{sport_slug}_%Y-%m-%d_%H%M%S.parquet")
     path = os.path.join(_DEFAULT_OUTPUT_DIR, filename)
 
     logger.info(f"Using default output path: {path}")
@@ -520,8 +522,9 @@ def save_picks(picks: list[Pick], path: str) -> None:
 
     # Write file
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(export.to_dict(), f, ensure_ascii=False, indent=2)
+        from src.scrapers.snapshot_io import write_snapshot
+
+        path = str(write_snapshot(path, export.to_dict()))
         logger.info(f"✓ Saved successfully to {path}")
     except IOError as e:
         logger.error(f"Failed to write file: {e}")
@@ -544,7 +547,7 @@ class UnderdogScraper:
         logger.info("Initialization complete")
 
     def _load_sport_to_supabase(self, sport: str, sport_picks: list[Pick]) -> None:
-        """Upsert one sport batch to odds.mlb_underdogs; JSON save is already done."""
+        """Upsert one sport batch to odds.player_props; JSON save is already done."""
         league = sport_to_league(sport)
         if league is None:
             logger.info(f"Skipping Supabase load for unmapped sport {sport!r}")
@@ -557,7 +560,7 @@ class UnderdogScraper:
                 league=league,
                 scraped_at=self.scraped_at,
             )
-            logger.info(f"Supabase odds.mlb_underdogs upserted {n} rows ({sport})")
+            logger.info(f"Supabase odds.player_props upserted {n} rows ({sport})")
         except Exception as e:
             logger.error(f"Supabase underdog load failed (JSON kept): {e}")
 
