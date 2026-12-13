@@ -2,7 +2,8 @@ import pandas as pd
 import pytest
 
 from src.scrapers.snapshot_io import write_snapshot
-from simulator.loaders import load_rotowire_starters, load_teams_active_roster
+from simulator.data.loaders import load_rotowire_starters, load_teams_active_roster
+from simulator.data.loaders_helpers import ROOT
 
 
 def _snapshot(name, team="MIL", fetched_at="2026-12-12T19:00:00-08:00"):
@@ -30,6 +31,11 @@ def _snapshot(name, team="MIL", fetched_at="2026-12-12T19:00:00-08:00"):
             }
         ],
     }
+
+
+def test_loader_root_is_the_repository_root():
+    assert (ROOT / "simulator" / "data" / "loaders.py").is_file()
+    assert (ROOT / "data").is_dir()
 
 
 def test_load_rotowire_starters_uses_latest_snapshot(tmp_path):

@@ -1,4 +1,6 @@
 data/
+!simulator/data/
+!simulator/data/**
 notebooks/nba/line_movement_analysis/reports/2026-10-24/quotes_normalized.csv
 src/data/
 artifacts/mlb/

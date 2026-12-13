@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 LINEUP_DIR = ROOT / "data" / "props" / "rotowire_nba_lineup"
 SNAPSHOT_NAME = re.compile(r"rotowire_nba_\d{4}-\d{2}-\d{2}_\d{6}\.parquet$")
 

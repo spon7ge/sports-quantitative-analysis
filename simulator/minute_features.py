@@ -3,7 +3,7 @@ import unicodedata
 import numpy as np
 import pandas as pd
 
-from simulator.loaders import load_rotowire_starters
+from simulator.data.loaders import load_rotowire_starters
 
 _TEAM_ALIASES = {
     "PHO": "PHX",

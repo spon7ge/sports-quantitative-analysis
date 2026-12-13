@@ -9,7 +9,7 @@ Run from the repo root:
 import argparse
 import time
 
-from simulator.loaders import load_playerlogs
+from simulator.data.loaders import load_playerlogs
 from simulator.minute_features import MinuteFeaturesBuilder
 from simulator.minutes_model import XGBoostMinutesModel
 from simulator.minutes_report import (

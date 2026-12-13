@@ -1,6 +1,6 @@
 from pathlib import Path
 import pandas as pd
-from simulator.loader_helpers import (
+from simulator.data.loaders_helpers import (
     LINEUP_DIR,
     ROOT,
     SNAPSHOT_NAME,
