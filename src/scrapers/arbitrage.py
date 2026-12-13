@@ -1,11 +1,15 @@
-"""Find same-line arbitrage across Novig, ProphetX, FanDuel, and DraftKings.
+"""Compare the newest odds snapshots for arbitrage, middles, and Pinnacle EV.
 
-Reads the newest snapshot written for each book. A bet is an arbitrage when the
-best price on each side of one market sums to less than 100% implied probability.
-Player props match on player, stat, and line. Game lines match on the two teams,
-the slate date, and the number: moneyline, full-game spread (MLB run line), and
-full-game total. First-half and quarter markets stay out so they cannot pair
-with the full game.
+Snapshots are Parquet files (a leftover JSON file still loads). A bet is an
+arbitrage when the best price on each side of one market sums to less than
+100% implied probability. A middle is the same market at two numbers with a
+gap of at least one point. Plus-EV bets are another book's price against
+Pinnacle's no-vig probability on that same side and number.
+
+Player props match on player, stat, and line. Game lines match on the two
+teams, the slate date, and the number: moneyline, full-game spread (MLB run
+line), and full-game total. First-half and quarter markets stay out so they
+cannot pair with the full game.
 """
 
 from __future__ import annotations
@@ -18,11 +22,33 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from src.models.odds import american_to_decimal, american_to_implied_probability
+import pyarrow as pa
 
-BOOKS: tuple[str, ...] = ("draftkings", "fanduel", "novig", "prophetx")
+from src.models.odds import (
+    american_to_decimal,
+    american_to_implied_probability,
+    expected_value,
+    remove_vig,
+)
+from src.scrapers.snapshot_io import read_snapshot, snapshot_paths
+
+_MARKET_BOOKS: tuple[str, ...] = (
+    "draftkings",
+    "fanduel",
+    "novig",
+    "prophetx",
+    "pinnacle",
+    "underdog",
+)
+_ASSUMED_BOOKS: tuple[str, ...] = ("prizepicks",)
+BOOKS: tuple[str, ...] = _MARKET_BOOKS
+_SHARP_BOOK = "pinnacle"
+# 2-pick Power Play pays 3x, so a standard leg breaks even near 57.7% (-137).
+# Demons and goblins have no published per-leg price, so they are left out.
+_PRIZEPICKS_STANDARD_AMERICAN = -137
 _EDGE_FLOOR = 1e-6
-_DISPLAY_LIMIT = 40
+_MIDDLE_GAP = 1.0
+_DISPLAY_LIMIT = 5
 _NY = ZoneInfo("America/New_York")
 
 _EVENT_SPLIT = re.compile(r"\s+(?:@|at|vs\.?|v)\s+", re.IGNORECASE)
@@ -33,11 +59,45 @@ _NON_PLAYER = re.compile(r"[^a-z0-9]+")
 _FRACTION = re.compile(r"(\.\d+)")
 _NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv"}
 
+_BOOK_DIRS: dict[str, str] = {"underdog": "underdogs"}
 _PATTERNS: dict[str, tuple[str, ...]] = {
     "novig": ("novig_*_props.json", "novig_*_team.json"),
     "prophetx": ("prophetx_*_props.json", "prophetx_*_team.json"),
     "fanduel": ("fanduel_*.json",),
     "draftkings": ("draftkings_*.json",),
+    "pinnacle": ("pinnacle_*_props.json", "pinnacle_*_team.json"),
+    "prizepicks": ("prizepicks_*.json",),
+    "underdog": ("underdog_*.json",),
+}
+_PERIOD_STAT = re.compile(r"\b(?:period|quarter|qtr|half|1h|2h|h1|h2)\b")
+_STAT_EXACT: dict[str, str] = {
+    "points": "points",
+    "pts": "points",
+    "rebounds": "rebounds",
+    "rebs": "rebounds",
+    "assists": "assists",
+    "asts": "assists",
+    "steals": "steals",
+    "blocks": "blocks",
+    "blocked shots": "blocks",
+    "turnovers": "turnovers",
+    "three pointers": "three_pointers",
+    "three pointers made": "three_pointers",
+    "three points made": "three_pointers",
+    "3 pt made": "three_pointers",
+    "3 pointers made": "three_pointers",
+    "threes": "three_pointers",
+    "pts rebs asts": "points_rebounds_assists",
+    "points rebounds assists": "points_rebounds_assists",
+    "pts rebs": "points_rebounds",
+    "points rebounds": "points_rebounds",
+    "pts asts": "points_assists",
+    "points assists": "points_assists",
+    "rebs asts": "rebounds_assists",
+    "rebounds assists": "rebounds_assists",
+    "blks stls": "steals_blocks",
+    "steals blocks": "steals_blocks",
+    "blocks steals": "steals_blocks",
 }
 
 
@@ -285,6 +345,17 @@ def format_american(odds: int) -> str:
     return str(odds)
 
 
+def canonical_stat(raw: str) -> str | None:
+    """Map book-specific prop names onto one key. Period markets return None."""
+    text = raw.strip().lower().replace("_", " ").replace("+", " ").replace("&", " ")
+    text = " ".join(text.replace("-", " ").split())
+    if not text or _PERIOD_STAT.search(text):
+        return None
+    if text in _STAT_EXACT:
+        return _STAT_EXACT[text]
+    return text.replace(" ", "_")
+
+
 @dataclass(frozen=True)
 class Quote:
     book: str
@@ -318,6 +389,32 @@ class Arb:
     edge: float
     left: Leg
     right: Leg
+
+
+@dataclass(frozen=True)
+class Middle:
+    league: str
+    market: str
+    description: str
+    width: float
+    hold: float
+    window: str
+    left: Leg
+    right: Leg
+    market_key: tuple
+
+
+@dataclass(frozen=True)
+class PlusEv:
+    league: str
+    market: str
+    description: str
+    book: str
+    side_label: str
+    american: int
+    fair: float
+    ev: float
+    sharp: str
 
 
 def _split_label_line(name: str) -> tuple[str, float | None]:
@@ -379,7 +476,8 @@ def _quote(
 
 
 def _teams_from_game(game: dict, league: str) -> frozenset[str]:
-    found = event_teams(str(game.get("name") or ""), league)
+    label = str(game.get("name") or game.get("label") or "")
+    found = event_teams(label, league)
     if found:
         return found
     ids: list[str] = []
@@ -391,9 +489,70 @@ def _teams_from_game(game: dict, league: str) -> frozenset[str]:
             team_id = canonical_team(str(comp["abbreviation"]), league)
         if team_id and team_id not in ids:
             ids.append(team_id)
+    for part in game.get("participants") or []:
+        if isinstance(part, str):
+            team_id = canonical_team(part, league)
+        elif isinstance(part, dict):
+            team_id = canonical_team(str(part.get("name") or ""), league)
+        else:
+            continue
+        if team_id and team_id not in ids:
+            ids.append(team_id)
     if len(ids) == 2:
         return frozenset(ids)
     return frozenset()
+
+
+def _prop_side_prices(prop: dict) -> list[tuple[str, int]]:
+    found: list[tuple[str, int]] = []
+    for side in ("over", "under"):
+        american = None
+        payload = prop.get(side)
+        if isinstance(payload, dict):
+            american = parse_american(payload.get("american"))
+        if american is None:
+            american = parse_american(prop.get(f"american_{side}"))
+        if american is not None:
+            found.append((side, american))
+    return found
+
+
+def _flatten_team_markets(markets: dict) -> dict:
+    """Turn Pinnacle period blocks into the flat rows the other books already use."""
+    flat: dict = {}
+    for key, rows in markets.items():
+        if not isinstance(rows, list):
+            continue
+        nested = bool(rows) and isinstance(rows[0], dict) and "lines" in rows[0]
+        if not nested:
+            flat[key] = rows
+            continue
+        converted: list[dict] = []
+        for block in rows:
+            if not isinstance(block, dict) or block.get("period") not in (0, None):
+                continue
+            for line in block.get("lines") or []:
+                if isinstance(line, dict):
+                    row = _pinnacle_line_row(str(key), line)
+                    if row is not None:
+                        converted.append(row)
+        flat[key] = converted
+    return flat
+
+
+def _pinnacle_line_row(market: str, line: dict) -> dict | None:
+    american = line.get("american")
+    if market == "total":
+        side = str(line.get("side") or "")
+        points = line.get("points")
+        return {"name": f"{side} {points}", "american": american, "line": points}
+    team = str(line.get("team") or "")
+    points = line.get("points")
+    if market in {"spread", "run_line", "run line"} and points is not None:
+        return {"name": f"{team} {points}", "american": american, "line": points}
+    if not team:
+        return None
+    return {"name": team, "american": american, "line": None}
 
 
 def _append(quotes: list[Quote], quote: Quote | None) -> None:
@@ -412,24 +571,18 @@ def _props_from_games(
         if not isinstance(game, dict):
             continue
         teams = _teams_from_game(game, league)
-        slate = slate_of(game.get("scheduled"))
-        event_label = str(game.get("name") or "")
+        slate = slate_of(game.get("scheduled") or game.get("start_time"))
+        event_label = str(game.get("name") or game.get("label") or "")
         for prop in game.get("props") or []:
             if not isinstance(prop, dict):
                 continue
             label = str(prop.get("player") or "").strip()
             key = player_key(label)
-            stat = str(prop.get("stat") or "").strip().lower()
+            stat = canonical_stat(str(prop.get("stat") or ""))
             line = parse_line(prop.get("line"))
-            if not key or not stat or line is None:
+            if not key or stat is None or line is None:
                 continue
-            for side in ("over", "under"):
-                payload = prop.get(side)
-                if not isinstance(payload, dict):
-                    continue
-                american = parse_american(payload.get("american"))
-                if american is None:
-                    continue
+            for side, american in _prop_side_prices(prop):
                 _append(
                     quotes,
                     _quote(
@@ -453,7 +606,7 @@ def _props_from_games(
         if isinstance(markets, dict):
             quotes.extend(
                 _game_lines_from_markets(
-                    markets,
+                    _flatten_team_markets(markets),
                     book=book,
                     league=league,
                     teams=teams,
@@ -526,7 +679,9 @@ def _game_lines_from_markets(
                 )
                 continue
             team_text, parsed_line = _split_label_line(name)
-            team_id = canonical_team(team_text or name, league)
+            team_id = canonical_team(name, league)
+            if team_id is None:
+                team_id = canonical_team(team_text or name, league)
             if team_id is None or team_id not in teams:
                 continue
             if kind == "moneyline":
@@ -582,9 +737,9 @@ def _picks_from_payload(payload: dict, *, book: str, league: str) -> list[Quote]
     for pick in payload.get("picks") or []:
         if not isinstance(pick, dict):
             continue
-        stat = str(pick.get("stat_name") or "").strip().lower()
+        stat = canonical_stat(str(pick.get("stat_name") or ""))
         choice = str(pick.get("choice") or "").strip().lower()
-        if choice not in {"over", "under"} or not stat:
+        if choice not in {"over", "under"} or stat is None:
             continue
         if stat in {"moneyline", "spread", "total", "run_line", "run line"}:
             continue
@@ -699,6 +854,42 @@ def _flat_game_line(row: dict, *, book: str, league: str) -> list[Quote]:
     return [quote] if quote else []
 
 
+def _prizepicks_quotes(payload: dict, league: str) -> list[Quote]:
+    quotes: list[Quote] = []
+    for row in payload.get("projections") or []:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("odds_type") or "").strip().lower() != "standard":
+            continue
+        label = str(row.get("player") or "").strip()
+        key = player_key(label)
+        stat = canonical_stat(str(row.get("stat_type") or ""))
+        line = parse_line(row.get("line_score"))
+        if not key or stat is None or line is None:
+            continue
+        for side in ("over", "under"):
+            _append(
+                quotes,
+                _quote(
+                    book="prizepicks",
+                    league=league,
+                    kind="prop",
+                    market_label="prop",
+                    teams=frozenset(),
+                    slate="",
+                    player_key_text=key,
+                    player_label=label,
+                    stat=stat,
+                    line=line,
+                    side=side,
+                    side_label=side,
+                    american=_PRIZEPICKS_STANDARD_AMERICAN,
+                    event_label="",
+                ),
+            )
+    return quotes
+
+
 def quotes_from_payload(book: str, league: str, payload: dict) -> list[Quote]:
     """Normalize one snapshot payload into comparable quotes."""
     if not isinstance(payload, dict):
@@ -706,6 +897,8 @@ def quotes_from_payload(book: str, league: str, payload: dict) -> list[Quote]:
     stated = str(payload.get("league") or league).strip().lower()
     if stated != league:
         return []
+    if book == "prizepicks":
+        return _prizepicks_quotes(payload, league)
     quotes: list[Quote] = []
     games = payload.get("games")
     if isinstance(games, list):
@@ -907,12 +1100,309 @@ def _side_arbs(quotes: list[Quote]) -> list[Arb]:
     return found
 
 
+def _same_context(left: Quote, right: Quote) -> bool:
+    if left.slate and right.slate and left.slate != right.slate:
+        return False
+    if left.teams and right.teams and left.teams != right.teams:
+        return False
+    return True
+
+
+def _hold(left: Quote, right: Quote) -> float:
+    return (
+        american_to_implied_probability(left.american)
+        + american_to_implied_probability(right.american)
+        - 1.0
+    )
+
+
+def _window_label(low: float, high: float) -> str:
+    start = int(low) + 1
+    end = int(high) - 1 if high == int(high) else int(high)
+    if end < start:
+        return "none"
+    if start == end:
+        return str(start)
+    return f"{start}-{end}"
+
+
+def _best_prices(quotes: list[Quote]) -> list[Quote]:
+    chosen: dict[tuple, Quote] = {}
+    for quote in quotes:
+        key = (quote.book, quote.side, _line_key(quote.line))
+        current = chosen.get(key)
+        if current is None or american_to_decimal(quote.american) > american_to_decimal(
+            current.american
+        ):
+            chosen[key] = quote
+    return list(chosen.values())
+
+
+def _keep_best_middles(middles: list[Middle]) -> list[Middle]:
+    best: dict[tuple, Middle] = {}
+    for middle in middles:
+        current = best.get(middle.market_key)
+        rank = (middle.hold, -middle.width, middle.description)
+        current_rank = None
+        if current is not None:
+            current_rank = (current.hold, -current.width, current.description)
+        if current_rank is None or rank < current_rank:
+            best[middle.market_key] = middle
+    return sorted(
+        best.values(),
+        key=lambda item: (item.hold, -item.width, item.description),
+    )
+
+
+def _two_sided_middles(bucket: list[Quote]) -> list[Middle]:
+    overs = [quote for quote in bucket if quote.side == "over"]
+    unders = [quote for quote in bucket if quote.side == "under"]
+    found: list[Middle] = []
+    for over in _best_prices(overs):
+        for under in _best_prices(unders):
+            if over.book == under.book or over.line is None or under.line is None:
+                continue
+            width = under.line - over.line
+            if width + 1e-9 < _MIDDLE_GAP or not _same_context(over, under):
+                continue
+            if over.kind == "prop":
+                player = _prefer_label(over.player_label, under.player_label)
+                description = f"{player} {over.stat.replace('_', ' ')}"
+                market_key = ("prop", over.league, over.player_key, over.stat)
+                market = "prop"
+            else:
+                description = f"{_event_label(over, under)} total".strip()
+                market_key = ("total", over.league, over.teams, over.slate)
+                market = "total"
+            first, second = _ordered(over, under)
+            found.append(
+                Middle(
+                    league=over.league,
+                    market=market,
+                    description=description,
+                    width=width,
+                    hold=_hold(over, under),
+                    window=_window_label(over.line, under.line),
+                    left=_leg(first),
+                    right=_leg(second),
+                    market_key=market_key,
+                )
+            )
+    return found
+
+
+def _spread_middles(bucket: list[Quote]) -> list[Middle]:
+    quotes = _best_prices(bucket)
+    found: list[Middle] = []
+    for index, left in enumerate(quotes):
+        for right in quotes[index + 1 :]:
+            if left.book == right.book or left.side == right.side:
+                continue
+            if (
+                left.line is None
+                or right.line is None
+                or left.line == 0
+                or right.line == 0
+            ):
+                continue
+            if (left.line > 0) == (right.line > 0) or not _same_context(left, right):
+                continue
+            fav, dog = (left, right) if left.line < 0 else (right, left)
+            width = dog.line - abs(fav.line or 0)
+            if width + 1e-9 < _MIDDLE_GAP:
+                continue
+            found.append(
+                Middle(
+                    league=left.league,
+                    market="spread",
+                    description=_event_label(left, right) or "spread",
+                    width=width,
+                    hold=_hold(left, right),
+                    window=_window_label(abs(fav.line or 0), dog.line),
+                    left=_leg(fav),
+                    right=_leg(dog),
+                    market_key=("spread", left.league, left.teams, left.slate),
+                )
+            )
+    return found
+
+
+def find_middles(quotes: list[Quote]) -> list[Middle]:
+    """One cheapest middle per market, cheapest juice first and wider gaps next."""
+    two_way: dict[tuple, list[Quote]] = {}
+    spreads: dict[tuple, list[Quote]] = {}
+    for quote in quotes:
+        if quote.book == "prizepicks":
+            continue
+        if quote.kind in {"prop", "total"} and quote.side in {"over", "under"}:
+            if quote.kind == "prop" and not quote.player_key:
+                continue
+            if quote.kind == "total" and len(quote.teams) != 2:
+                continue
+            if quote.kind == "prop":
+                key = ("prop", quote.league, quote.player_key, quote.stat)
+            else:
+                key = ("total", quote.league, quote.teams, quote.slate)
+            two_way.setdefault(key, []).append(quote)
+        elif quote.kind == "spread" and len(quote.teams) == 2:
+            key = ("spread", quote.league, quote.teams, quote.slate)
+            spreads.setdefault(key, []).append(quote)
+    found: list[Middle] = []
+    for bucket in two_way.values():
+        found.extend(_two_sided_middles(bucket))
+    for bucket in spreads.values():
+        found.extend(_spread_middles(bucket))
+    return _keep_best_middles(found)
+
+
+def _sharp_key(quote: Quote) -> tuple | None:
+    if quote.kind == "prop":
+        if not quote.player_key or quote.line is None:
+            return None
+        return (
+            "prop",
+            quote.league,
+            quote.player_key,
+            quote.stat,
+            _line_key(quote.line),
+        )
+    if quote.kind == "total" and len(quote.teams) == 2 and quote.line is not None:
+        return ("total", quote.league, quote.teams, _line_key(quote.line))
+    if quote.kind == "moneyline" and len(quote.teams) == 2:
+        return ("moneyline", quote.league, quote.teams)
+    if quote.kind == "spread" and len(quote.teams) == 2 and quote.line is not None:
+        return ("spread", quote.league, quote.teams, _line_key(abs(quote.line)))
+    return None
+
+
+def _describe(quote: Quote) -> str:
+    if quote.kind == "prop":
+        stat = quote.stat.replace("_", " ")
+        return f"{quote.player_label} {stat} {format_number(quote.line or 0)}"
+    if quote.kind == "total":
+        return f"{quote.event_label} total {format_number(quote.line or 0)}".strip()
+    return quote.event_label or quote.market_label
+
+
+def _sharp_text(sides: dict[str, Quote]) -> str:
+    order = {"over": 0, "under": 1}
+    ranked = sorted(
+        sides.values(),
+        key=lambda quote: (order.get(quote.side, 2), quote.side_label),
+    )
+    return " / ".join(
+        f"{quote.side_label} {format_american(quote.american)}" for quote in ranked
+    )
+
+
+def find_plus_ev(quotes: list[Quote], *, sharp: str = _SHARP_BOOK) -> list[PlusEv]:
+    """Positive EV versus the sharp book's no-vig price on the same side and number."""
+    grouped: dict[tuple, dict[str, list[Quote]]] = {}
+    for quote in quotes:
+        if quote.book != sharp:
+            continue
+        key = _sharp_key(quote)
+        if key is None:
+            continue
+        grouped.setdefault(key, {}).setdefault(quote.side, []).append(quote)
+    markets: dict[tuple, tuple[dict[str, float], Quote, str]] = {}
+    for key, sides in grouped.items():
+        if len(sides) != 2:
+            continue
+        chosen = {side: _best(items) for side, items in sides.items()}
+        pair = list(chosen.values())
+        if pair[0].kind == "spread":
+            lines = [quote.line for quote in pair]
+            if any(line is None or line == 0 for line in lines):
+                continue
+            if (pair[0].line or 0) > 0 and (pair[1].line or 0) > 0:
+                continue
+            if (pair[0].line or 0) < 0 and (pair[1].line or 0) < 0:
+                continue
+        fair_left, fair_right = remove_vig(pair[0].american, pair[1].american)
+        fair = {pair[0].side: fair_left, pair[1].side: fair_right}
+        markets[key] = (fair, pair[0], _sharp_text(chosen))
+    best: dict[tuple, PlusEv] = {}
+    for quote in quotes:
+        if quote.book == sharp:
+            continue
+        key = _sharp_key(quote)
+        if key is None or key not in markets:
+            continue
+        fair_map, anchor, sharp_label = markets[key]
+        fair = fair_map.get(quote.side)
+        if fair is None or not _same_context(anchor, quote):
+            continue
+        ev = expected_value(fair, 1.0 - fair, quote.american)
+        if ev <= _EDGE_FLOOR:
+            continue
+        bet = PlusEv(
+            league=quote.league,
+            market=quote.market_label,
+            description=_describe(quote),
+            book=quote.book,
+            side_label=quote.side_label,
+            american=quote.american,
+            fair=fair,
+            ev=ev,
+            sharp=sharp_label,
+        )
+        identity = (bet.book, bet.description, bet.side_label)
+        current = best.get(identity)
+        if current is None or bet.ev > current.ev:
+            best[identity] = bet
+    return sorted(best.values(), key=lambda bet: (-bet.ev, bet.book, bet.description))
+
+
+def _format_arb(arb: Arb) -> str:
+    return (
+        f"  {arb.league} {arb.market}: {arb.description} | "
+        f"{arb.left.side_label} {arb.left.book} {format_american(arb.left.american)} | "
+        f"{arb.right.side_label} {arb.right.book} "
+        f"{format_american(arb.right.american)} | "
+        f"edge {arb.edge * 100:.2f}%"
+    )
+
+
+def _format_middle(middle: Middle) -> str:
+    return (
+        f"  {middle.league} {middle.market}: {middle.description} | "
+        f"{middle.left.side_label} {middle.left.book} "
+        f"{format_american(middle.left.american)} | "
+        f"{middle.right.side_label} {middle.right.book} "
+        f"{format_american(middle.right.american)} | "
+        f"middle {middle.window} | juice {middle.hold * 100:.2f}%"
+    )
+
+
+def _format_ev(bet: PlusEv) -> str:
+    return (
+        f"  {bet.league} {bet.market}: {bet.description} {bet.side_label} | "
+        f"{bet.book} {format_american(bet.american)} | "
+        f"fair {bet.fair * 100:.1f}% | ev {bet.ev * 100:.2f}% | "
+        f"pinnacle {bet.sharp}"
+    )
+
+
+def _append_top(lines: list[str], rows: list[str]) -> None:
+    if not rows:
+        lines.append("  none")
+        return
+    lines.append(f"  {len(rows)} found")
+    lines.extend(rows[:_DISPLAY_LIMIT])
+
+
 def format_report(
     arbs: list[Arb],
     *,
     books_seen: list[str],
     books_missing: list[str],
     game_line_books: list[str] | None = None,
+    middles: list[Middle] | None = None,
+    plus_ev: list[PlusEv] | None = None,
+    sharp_note: str | None = None,
+    ev_missing: list[str] | None = None,
+    ev_books: list[str] | None = None,
 ) -> list[str]:
     lines = ["=== Arbitrage ==="]
     if books_seen:
@@ -922,23 +1412,31 @@ def format_report(
         lines.append(f"  game lines: {shown}")
     if books_missing:
         lines.append("  missing: " + ", ".join(sorted(books_missing)))
-    if not arbs:
-        lines.append("  none")
-        return lines
-    ordered = sorted(arbs, key=lambda arb: (-arb.edge, arb.league, arb.description))
-    lines.append(f"  {len(ordered)} found")
-    for arb in ordered[:_DISPLAY_LIMIT]:
-        left_price = format_american(arb.left.american)
-        right_price = format_american(arb.right.american)
-        lines.append(
-            f"  {arb.league} {arb.market}: {arb.description} | "
-            f"{arb.left.side_label} {arb.left.book} {left_price} | "
-            f"{arb.right.side_label} {arb.right.book} {right_price} | "
-            f"edge {arb.edge * 100:.2f}%"
-        )
-    extra = len(ordered) - _DISPLAY_LIMIT
-    if extra > 0:
-        lines.append(f"  and {extra} more")
+    ordered_arbs = sorted(
+        arbs,
+        key=lambda arb: (-arb.edge, arb.league, arb.description),
+    )
+    _append_top(lines, [_format_arb(arb) for arb in ordered_arbs])
+
+    lines.append("=== Middling ===")
+    ordered_middles = sorted(
+        middles or [],
+        key=lambda middle: (middle.hold, -middle.width, middle.description),
+    )
+    _append_top(lines, [_format_middle(middle) for middle in ordered_middles])
+
+    lines.append("=== Plus EV vs Pinnacle ===")
+    if ev_books:
+        lines.append("  books: " + ", ".join(ev_books))
+    if sharp_note:
+        lines.append(f"  {sharp_note}")
+    if ev_missing:
+        lines.append("  missing: " + ", ".join(sorted(ev_missing)))
+    ordered_ev = sorted(
+        plus_ev or [],
+        key=lambda bet: (-bet.ev, bet.book, bet.description),
+    )
+    _append_top(lines, [_format_ev(bet) for bet in ordered_ev])
     return lines
 
 
@@ -956,11 +1454,10 @@ def _latest_file(
     if not directory.is_dir():
         return None
     matches: list[Path] = []
-    for path in directory.glob(pattern):
-        team_file_on_props_glob = (
-            path.name.endswith("_team.json") and pattern.endswith("_props.json")
-        )
-        if not path.is_file() or team_file_on_props_glob:
+    props_glob = pattern.endswith("_props.json") or pattern.endswith("_props.parquet")
+    for path in snapshot_paths(directory, pattern):
+        team_file = path.name.endswith(("_team.json", "_team.parquet"))
+        if team_file and props_glob:
             continue
         if not_before is not None and path.stat().st_mtime + 1 < not_before:
             continue
@@ -971,8 +1468,7 @@ def _latest_file(
 
 
 def _load_file(path: Path, *, book: str, league: str) -> list[Quote]:
-    with path.open(encoding="utf-8") as handle:
-        payload = json.load(handle)
+    payload = read_snapshot(path)
     if not isinstance(payload, dict):
         raise ValueError(f"snapshot {path.name} is not an object")
     return quotes_from_payload(book, league, payload)
@@ -984,7 +1480,7 @@ def _load_book(
     book: str,
     not_before: float | None,
 ) -> tuple[list[Quote], str]:
-    directory = root / book / league
+    directory = root / _BOOK_DIRS.get(book, book) / league
     patterns = _PATTERNS.get(book, ())
     paths = [
         path
@@ -998,7 +1494,13 @@ def _load_book(
     for path in paths:
         try:
             quotes.extend(_load_file(path, book=book, league=league))
-        except (OSError, json.JSONDecodeError, UnicodeError, ValueError) as exc:
+        except (
+            OSError,
+            json.JSONDecodeError,
+            UnicodeError,
+            ValueError,
+            pa.ArrowException,
+        ) as exc:
             print(f"  {book}: unreadable snapshot {path.name} ({exc})", flush=True)
             continue
         loaded = True
@@ -1013,7 +1515,7 @@ def report_arbitrage(
     not_before: float | None = None,
     root: Path | None = None,
 ) -> int:
-    """Print arbitrage from the newest snapshots. Returns how many were found.
+    """Print arbitrage, middles, and Pinnacle EV. Returns how many arbs were found.
 
     ``not_before`` is an epoch timestamp. Snapshots older than that are ignored
     so a book that failed this cycle is not compared with a stale file.
@@ -1021,26 +1523,50 @@ def report_arbitrage(
     leagues = (league,) if league else ("mlb", "nba")
     props_root = root or default_props_root()
     quotes: list[Quote] = []
+    assumed: list[Quote] = []
     seen: set[str] = set()
     missing: set[str] = set()
+    ev_missing: set[str] = set()
     for league_name in leagues:
         if league_name not in _LEAGUE_TEAMS:
             print(f"  unknown league {league_name}", flush=True)
             continue
-        for book in BOOKS:
+        for book in _MARKET_BOOKS:
             loaded, status = _load_book(props_root, league_name, book, not_before)
             if status == "ok":
                 seen.add(book)
                 quotes.extend(loaded)
             else:
                 missing.add(book)
+        for book in _ASSUMED_BOOKS:
+            loaded, status = _load_book(props_root, league_name, book, not_before)
+            if status == "ok":
+                assumed.extend(loaded)
+            else:
+                ev_missing.add(book)
     arbs = find_arbs(quotes)
+    middles = find_middles(quotes)
+    plus_ev = find_plus_ev(quotes + assumed) if _SHARP_BOOK in seen else []
+    ev_books = sorted((seen - {_SHARP_BOOK}) | (set(_ASSUMED_BOOKS) - ev_missing))
+    if _SHARP_BOOK in seen:
+        sharp_note = "prizepicks standard at -137 (2-pick power play breakeven)"
+        prizepicks_loaded = "prizepicks" not in ev_missing
+        prizepicks_hit = any(bet.book == "prizepicks" for bet in plus_ev)
+        if prizepicks_loaded and not prizepicks_hit:
+            sharp_note += "; no standard line cleared that price"
+    else:
+        sharp_note = "sharp missing: pinnacle"
     game_line_books = sorted({quote.book for quote in quotes if quote.kind != "prop"})
     for line in format_report(
         arbs,
         books_seen=sorted(seen),
         books_missing=sorted(missing - seen),
         game_line_books=game_line_books,
+        middles=middles,
+        plus_ev=plus_ev,
+        sharp_note=sharp_note,
+        ev_missing=sorted(ev_missing),
+        ev_books=ev_books,
     ):
         print(line, flush=True)
     return len(arbs)
