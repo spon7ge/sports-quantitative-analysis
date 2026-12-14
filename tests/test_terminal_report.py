@@ -1,6 +1,6 @@
 import pandas as pd
 
-from simulator.minutes_report import BAR_WIDTH, gap_chart, progress_line
+from game_simulation_engine.minutes.minutes_report import BAR_WIDTH, gap_chart, progress_line
 
 
 def test_progress_line_fills_bar_and_estimates_time_left():

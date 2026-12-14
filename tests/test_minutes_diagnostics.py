@@ -3,7 +3,7 @@ import pandas as pd
 import pytest
 from xgboost import XGBRegressor
 
-from simulator.minutes_report import (
+from game_simulation_engine.minutes.minutes_report import (
     big_miss_report, bias_report, feature_importance, score, subgroup_report,
 )
 

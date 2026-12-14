@@ -2,9 +2,9 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
-
-from simulator.minute_features import MinuteFeaturesBuilder
-from simulator.minutes_model import XGBoostMinutesModel
+from game_simulation_engine.minutes.minute_features import MinuteFeaturesBuilder
+from game_simulation_engine.minutes.minutes_distribution import MinutesDistribution
+from game_simulation_engine.minutes.minutes_model import XGBoostMinutesModel
 
 SEASONS = (
     XGBoostMinutesModel.TRAIN_SEASONS
@@ -19,17 +19,25 @@ def make_features(rows_per_season=60):
     n = rows_per_season * len(SEASONS)
     features = pd.DataFrame(rng.normal(size=(n, len(columns))), columns=columns)
     features["season_year"] = np.repeat(SEASONS, rows_per_season)
-    features["game_date"] = np.concatenate([
-        pd.date_range(f"{s[:4]}-10-25", f"{int(s[:4]) + 1}-04-10", periods=rows_per_season)
-        for s in SEASONS
-    ])
+    features["game_date"] = np.concatenate(
+        [
+            pd.date_range(
+                f"{s[:4]}-10-25", f"{int(s[:4]) + 1}-04-10", periods=rows_per_season
+            )
+            for s in SEASONS
+        ]
+    )
     features["min"] = 20 + 5 * features["min_ewm_5"] + rng.normal(size=n)
     features["min_last_5"] = 20 + rng.normal(scale=3, size=n)
     return features
 
 
 def fake_evaluate(rows):
-    return {"n_player_games": len(rows), "first": rows["game_date"].min(), "last": rows["game_date"].max()}
+    return {
+        "n_player_games": len(rows),
+        "first": rows["game_date"].min(),
+        "last": rows["game_date"].max(),
+    }
 
 
 def test_split_returns_only_requested_seasons():
@@ -50,7 +58,9 @@ def test_fit_trains_with_validation_season():
 
 
 def test_fit_accepts_custom_seasons():
-    model = XGBoostMinutesModel(make_features()).fit(["2019-20", "2020-21"], ["2021-22"])
+    model = XGBoostMinutesModel(make_features()).fit(
+        ["2019-20", "2020-21"], ["2021-22"]
+    )
 
     assert model.model is not None
 
@@ -99,22 +109,28 @@ def test_walk_forward_trains_before_month_and_scores_only_that_month():
     windows = model._monthly_windows()[:2]
     train_ends = []
     tune = model._tune
-    model._tune = lambda mask: train_ends.append(model.game_dates[mask].max()) or tune(mask)
+    model._tune = lambda mask: train_ends.append(model.game_dates[mask].max()) or tune(
+        mask
+    )
 
     results = model._walk_forward(windows)
 
-    for (_, cutoff, month_end), train_end, row in zip(windows, train_ends, results.itertuples()):
+    for (_, cutoff, month_end), train_end, row in zip(
+        windows, train_ends, results.itertuples()
+    ):
         assert train_end < cutoff
         assert cutoff <= row.first and row.last < month_end
     assert set(results["max_depth"]) <= {p["max_depth"] for p in model.PARAM_GRID}
 
 
 def test_last_5_average_uses_only_previous_games():
-    logs = pd.DataFrame({
-        "player_id": [1] * 7,
-        "game_date": pd.date_range("2024-01-01", periods=7),
-        "min": [10.0, 20, 30, 40, 50, 60, 70],
-    })
+    logs = pd.DataFrame(
+        {
+            "player_id": [1] * 7,
+            "game_date": pd.date_range("2024-01-01", periods=7),
+            "min": [10.0, 20, 30, 40, 50, 60, 70],
+        }
+    )
 
     last_5 = MinuteFeaturesBuilder(logs).last_5_average()
 
@@ -173,7 +189,9 @@ def test_walk_forward_keeps_out_of_sample_predictions():
     model = XGBoostMinutesModel(make_features())
     windows = model._monthly_windows()[:2]
 
-    model._walk_forward(windows, params={"max_depth": 3, "min_child_weight": 1, "n_estimators": 20})
+    model._walk_forward(
+        windows, params={"max_depth": 3, "min_child_weight": 1, "n_estimators": 20}
+    )
 
     dates = model.game_dates[model.predictions.index]
     assert "pred" in model.predictions.columns
@@ -185,7 +203,9 @@ def test_walk_forward_reports_progress_after_each_month():
     model.evaluate = fake_evaluate
     calls = []
 
-    model._walk_forward(model._monthly_windows()[:2], on_month=lambda *args: calls.append(args))
+    model._walk_forward(
+        model._monthly_windows()[:2], on_month=lambda *args: calls.append(args)
+    )
 
     assert calls == [(1, 2, "2022-10"), (2, 2, "2022-11")]
 
@@ -240,3 +260,32 @@ def test_save_model_defaults_to_saved_models_dir():
 
     assert path.name == "xgb_minutes_model.joblib"
     assert path.parts[-3:] == ("models", "saved_models", "xgb_minutes_model.joblib")
+
+
+def test_save_minutes_distribution_requires_walk_forward_predictions(tmp_path):
+    model = XGBoostMinutesModel(make_features())
+
+    with pytest.raises(RuntimeError, match="walk-forward"):
+        model.save_minutes_distribution(tmp_path / "minutes_errors.joblib")
+
+
+def test_save_minutes_distribution_uses_out_of_sample_predictions(tmp_path):
+    model = XGBoostMinutesModel(make_features())
+    model.predictions = model.features.head(20).assign(
+        pred=lambda rows: rows["min"] + 2
+    )
+    path = tmp_path / "minutes_errors.joblib"
+
+    written = model.save_minutes_distribution(path, min_pool_size=1)
+    loaded = MinutesDistribution.load(path)
+
+    assert written == path
+    assert loaded.n_player_games == 20
+    assert loaded.as_of == pd.to_datetime(model.predictions["game_date"]).max()
+
+
+def test_minutes_distribution_defaults_to_saved_models_dir():
+    path = XGBoostMinutesModel.SAVED_MINUTES_DISTRIBUTION_PATH
+
+    assert path.name == "xgb_minutes_errors.joblib"
+    assert path.parts[-3:] == ("models", "saved_models", path.name)
