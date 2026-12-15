@@ -101,8 +101,18 @@ class MinutesDistribution:
         )
         return float(rng.choice(pool))
 
-    def sample(self, rotation, rng):
-        """Sample one bounded 240-minute regulation allocation."""
+    def sample(self, rotation, rng, script_sd=0.0):
+        """Sample one bounded 240-minute regulation allocation.
+
+        An optional ``play_prob`` column is each player's chance of playing at
+        all. The residual pools hold only games a player appeared in, so they
+        carry no did-not-play risk of their own.
+
+        ``script_sd`` is the SD, in minutes, of one shared game-script draw per
+        team: starters all gain it and the bench loses it, so a blowout moves
+        the whole starting five together. Independent residuals cannot do this.
+        The default 0 keeps the old behaviour. Fit it with minutes_check.script_check.
+        """
         required = {"proj_min", "starter"}
         missing = required - set(rotation.columns)
         if missing:
@@ -115,21 +125,76 @@ class MinutesDistribution:
         projected = pd.to_numeric(rotation["proj_min"], errors="raise")
         if not np.isfinite(projected).all() or (projected < 0).any():
             raise ValueError("proj_min must contain finite nonnegative values")
+        dressed = self._draw_dressed(rotation, rng)
 
         errors = [
             self.sample_error(starter, prediction, rng)
             for starter, prediction in zip(rotation["starter"], projected)
         ]
-        sampled = (projected + np.asarray(errors)).clip(lower=0, upper=48)
+        shift = np.zeros(len(projected))
+        if script_sd > 0:
+            starter = rotation["starter"].astype(bool).to_numpy()
+            bench = ~starter & (projected.to_numpy() > 0)
+            if starter.any() and bench.any():
+                z = rng.normal(0.0, script_sd)
+                shift = np.where(starter, z, 0.0) - np.where(bench, z * starter.sum() / bench.sum(), 0.0)
+        sampled = (projected + np.asarray(errors) + shift).clip(lower=0, upper=48)
+        sampled[~dressed] = 0.0
 
         if sampled.gt(0).sum() < 5:
-            for player_id in projected.sort_values(ascending=False).index:
+            order = projected[dressed].sort_values(ascending=False).index
+            for player_id in order:
                 if sampled.at[player_id] <= 0:
                     sampled.at[player_id] = 1.0
                 if sampled.gt(0).sum() == 5:
                     break
 
         return scale_to_total(sampled, total=240.0, cap=48.0)
+
+    def summary(self, rotation, n=10_000, seed=None, over=(), script_sd=0.0):
+        """Each player's regulation-minute distribution over `n` draws of sample.
+
+        Returns one row per player: projection, mean, sd, 10th/50th/90th
+        percentiles and the chance of not playing. Each value in `over` adds a
+        ``p_over_<line>`` column, the chance of playing more than that line.
+        """
+        if n < 1:
+            raise ValueError("n must be at least 1")
+        rng = np.random.default_rng(seed)
+        draws = np.vstack([self.sample(rotation, rng, script_sd).to_numpy() for _ in range(n)])
+        p10, p50, p90 = np.percentile(draws, [10, 50, 90], axis=0)
+        table = pd.DataFrame(
+            {
+                "proj_min": rotation["proj_min"].to_numpy(dtype=float),
+                "mean": draws.mean(axis=0),
+                "sd": draws.std(axis=0),
+                "p10": p10,
+                "p50": p50,
+                "p90": p90,
+                "p_dnp": (draws == 0).mean(axis=0),
+            },
+            index=rotation.index,
+        )
+        for line in over:
+            table[f"p_over_{line}"] = (draws > line).mean(axis=0)
+        return table
+
+    @staticmethod
+    def _draw_dressed(rotation, rng):
+        """True for players who play this simulation. Everyone, without play_prob."""
+        if "play_prob" not in rotation.columns:
+            return pd.Series(True, index=rotation.index)
+        play_prob = pd.to_numeric(rotation["play_prob"], errors="raise")
+        if not play_prob.between(0, 1).all():
+            raise ValueError("play_prob must be between 0 and 1")
+        dressed = pd.Series(
+            rng.random(len(rotation)) < play_prob.to_numpy(), index=rotation.index
+        )
+        if dressed.sum() < 5:
+            # A team always fields five, so the likeliest scratches suit up.
+            likeliest = play_prob[~dressed].sort_values(ascending=False, kind="stable")
+            dressed[likeliest.index[: 5 - dressed.sum()]] = True
+        return dressed
 
     def save(self, path=None):
         """Persist the grouped residual artifact."""
