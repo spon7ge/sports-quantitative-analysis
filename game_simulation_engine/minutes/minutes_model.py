@@ -63,36 +63,11 @@ class XGBoostMinutesModel:
         rows = self.features[mask]
         return rows[self.feature_columns], rows[self.target]
 
-    def _split(self, seasons):
-        return self._xy(self.features["season_year"].isin(seasons))
-
     def _research_mask(self):
         """Every season except the holdout. Walk-forward never looks past this."""
         return self.features["season_year"].isin(
             self.TRAIN_SEASONS + self.VALID_SEASONS
         )
-
-    def fit(self, train_seasons=None, valid_seasons=None):
-        if train_seasons is None:
-            train_seasons = self.TRAIN_SEASONS
-        if valid_seasons is None:
-            valid_seasons = self.VALID_SEASONS
-        X_train, y_train = self._split(train_seasons)
-        X_valid, y_valid = self._split(valid_seasons)
-        self.model = XGBRegressor(
-            n_estimators=1000,
-            max_depth=4,
-            learning_rate=0.1,
-            subsample=0.8,
-            colsample_bytree=0.8,
-            gamma=0.0,
-            reg_alpha=0.0,
-            reg_lambda=1.0,
-            random_state=42,
-            early_stopping_rounds=10,
-        )
-        self.model.fit(X_train, y_train, eval_set=[(X_valid, y_valid)], verbose=False)
-        return self
 
     def walk_forward_anchored(self, min_train_seasons=3, params=None, on_month=None):
         """Refit every month on all games since the first season."""
@@ -217,8 +192,7 @@ class XGBoostMinutesModel:
         """Predicted minutes for each row of `rows`, a slice of self.features."""
         if self.model is None:
             raise RuntimeError(
-                "No trained model. Call fit(), a walk-forward method, "
-                "or final_audit() first."
+                "No trained model. Call a walk-forward method or final_audit() first."
             )
         return pd.Series(
             self.model.predict(rows[self.feature_columns]), index=rows.index
@@ -232,8 +206,7 @@ class XGBoostMinutesModel:
         """Write the fitted regressor."""
         if self.model is None:
             raise RuntimeError(
-                "No trained model. Call fit(), a walk-forward method, "
-                "or final_audit() first."
+                "No trained model. Call a walk-forward method or final_audit() first."
             )
         if path is None:
             path = self.SAVED_MODEL_PATH

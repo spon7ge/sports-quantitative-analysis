@@ -40,29 +40,13 @@ def fake_evaluate(rows):
     }
 
 
-def test_split_returns_only_requested_seasons():
-    features = make_features()
-    model = XGBoostMinutesModel(features)
-
-    X, y = model._split(model.VALID_SEASONS)
-
-    assert list(X.columns) == model.feature_columns
-    assert len(X) == len(y) == 60
-    assert (features.loc[X.index, "season_year"] == "2025-26").all()
-
-
-def test_fit_trains_with_validation_season():
-    model = XGBoostMinutesModel(make_features()).fit()
-
-    assert model.model.best_iteration >= 0
-
-
-def test_fit_accepts_custom_seasons():
-    model = XGBoostMinutesModel(make_features()).fit(
-        ["2019-20", "2020-21"], ["2021-22"]
+def trained_model():
+    model = XGBoostMinutesModel(make_features())
+    model._train(
+        model._research_mask(),
+        {"max_depth": 3, "min_child_weight": 1, "n_estimators": 50},
     )
-
-    assert model.model is not None
+    return model
 
 
 def test_monthly_windows_start_after_min_train_seasons():
@@ -147,7 +131,7 @@ def test_predict_before_training_raises():
 
 
 def test_predict_returns_one_value_per_row():
-    model = XGBoostMinutesModel(make_features()).fit()
+    model = trained_model()
     rows = model.features.head(10)
 
     predictions = model.predict(rows)
@@ -156,7 +140,7 @@ def test_predict_returns_one_value_per_row():
 
 
 def test_evaluate_compares_model_with_every_baseline():
-    model = XGBoostMinutesModel(make_features()).fit()
+    model = trained_model()
     rows = model.features[model.features["season_year"] == "2026-27"].copy()
     rows.loc[rows.index[:5], "season_average"] = np.nan
     scored = rows.iloc[5:]
@@ -241,7 +225,7 @@ def test_save_model_before_training_raises(tmp_path):
 
 
 def test_save_model_reloads_with_the_same_predictions(tmp_path):
-    model = XGBoostMinutesModel(make_features()).fit()
+    model = trained_model()
     rows = model.features.head(10)
     before = model.predict(rows)
     path = tmp_path / "saved_models" / "xgb_minutes_model.joblib"
