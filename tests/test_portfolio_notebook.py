@@ -49,11 +49,12 @@ def _quotes():
                 "fetched_at": "2026-12-13T22:58:00+00:00",
             }
             for book, market, side, line, american in [
-                ("best", "player_prop", "over", 20, 200),
-                ("worse", "player_prop", "over", 20, 150),
-                ("best", "player_prop", "over", 20.5, 250),
-                ("best", "player_prop", "over", 21.5, 240),
-                ("best", "moneyline", "home", None, 150),
+                ("fanduel", "player_prop", "over", 20, 200),
+                ("draftkings", "player_prop", "over", 20, 150),
+                ("novig", "player_prop", "over", 20, 400),
+                ("fanduel", "player_prop", "over", 20.5, 250),
+                ("pinnacle", "player_prop", "over", 21.5, 240),
+                ("draftkings", "moneyline", "home", None, 150),
             ]
         ]
     )
@@ -92,8 +93,9 @@ def test_notebook_optimizes_current_quotes_using_aligned_net_payouts(pricing):
     result = state["portfolio_result"]
 
     assert candidates["selection"].is_unique
-    assert "worse" not in set(candidates["book"])
+    assert set(candidates["book"]) <= {"fanduel", "draftkings", "pinnacle"}
     line_20 = candidates.index[candidates["selection"].map(lambda s: s.line == 20)][0]
+    assert candidates.at[line_20, "book"] == "fanduel"
     np.testing.assert_array_equal(returns[line_20], [2, 0, 0, -1, 2, 2])
     assert result.expected_return == pytest.approx(returns.mean() @ result.weights)
     assert result.variance == pytest.approx(
