@@ -77,18 +77,24 @@ _ALPHA = 1 - math.exp(-math.log(2) / EWM_HALFLIFE)
 
 
 def elapsed_cs(clock: pd.Series, period: pd.Series) -> pd.Series:
-    """Elapsed centiseconds from a `PT<MM>M<SS.hh>S` countdown."""
-    parts = (
-        clock.astype("string")
-        .str.strip()
-        .str.extract(r"^PT(\d+)M(\d+)(?:\.(\d{1,2}))?S$")
+    """Elapsed centiseconds from a countdown clock.
+
+    ``12:00`` and the older ``PT<MM>M<SS.hh>S`` form both count down from the
+    period start.
+    """
+    text = clock.astype("string").str.strip()
+    period_time = text.str.extract(r"^PT(\d+)M(\d+)(?:\.(\d{1,2}))?S$")
+    countdown = text.str.extract(r"^(\d+):(\d{1,2})(?:\.(\d))?$")
+    minutes = pd.to_numeric(period_time[0], errors="coerce").fillna(
+        pd.to_numeric(countdown[0], errors="coerce")
     )
-    hundredths = pd.to_numeric(parts[2].str.ljust(2, "0"), errors="coerce")
-    remaining = (
-        pd.to_numeric(parts[0], errors="coerce") * 6_000
-        + pd.to_numeric(parts[1], errors="coerce") * 100
-        + hundredths.fillna(0)
+    seconds = pd.to_numeric(period_time[1], errors="coerce").fillna(
+        pd.to_numeric(countdown[1], errors="coerce")
     )
+    period_hundredths = pd.to_numeric(period_time[2].str.ljust(2, "0"), errors="coerce")
+    countdown_hundredths = pd.to_numeric(countdown[2], errors="coerce") * 10
+    hundredths = period_hundredths.fillna(countdown_hundredths).fillna(0)
+    remaining = minutes * 6_000 + seconds * 100 + hundredths
     length = np.where(
         pd.to_numeric(period, errors="coerce").to_numpy() <= 4,
         REGULATION_CS,

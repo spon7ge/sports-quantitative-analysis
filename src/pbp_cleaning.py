@@ -17,6 +17,7 @@ CORNER_DEGREES = math.degrees(math.atan2(22.0, math.sqrt(23.75**2 - 22.0**2)))
 CENTER_DEGREES = math.degrees(math.atan2(LANE_HALF_FEET, FREE_THROW_FEET))
 _SUB_PATTERN = re.compile(r"^SUB:\s*(.+?)\s+FOR\s+(.+?)\s*$", re.I)
 _CLOCK = re.compile(r"^PT(?:(\d+)M)?(\d+(?:\.\d+)?)S$")
+_COUNTDOWN = re.compile(r"^(\d+):(\d{2})(?:\.(\d))?$")
 # GameRotation measures tenths of a second from the opening tip.
 _REGULATION_TENTHS = 12 * 60 * 10
 _OVERTIME_TENTHS = 5 * 60 * 10
@@ -80,7 +81,8 @@ def clean_pbp(pbp: pd.DataFrame, boxscore: pd.DataFrame) -> pd.DataFrame:
     Scores carry forward inside each game. ``player_1`` through ``player_5``
     are the five for ``teamTricode``, and ``opp_player_1`` through
     ``opp_player_5`` are the other five. Field goals also get ``shotArea`` and
-    ``shotDetails``.
+    ``shotDetails``. ``clock`` stays in the feed form ``PT12M00.00S`` so the
+    next cleaner can read it.
     """
 
     _require_columns(pbp, _PBP_COLUMNS, "play-by-play")
@@ -99,6 +101,40 @@ def clean_pbp(pbp: pd.DataFrame, boxscore: pd.DataFrame) -> pd.DataFrame:
     frame[_LINEUP_COLUMNS] = lineups
     _add_shot_columns(frame)
     return frame
+
+
+def format_game_clocks(clock: pd.Series) -> pd.Series:
+    """Turn ``PT12M00.00S`` into a countdown that starts at ``12:00``.
+
+    Whole seconds drop the fraction. A tenth of a second stays, as in
+    ``0:54.1``. Clocks that already count down are returned in that shape.
+    Missing values stay missing.
+    """
+
+    text = clock.astype("string").str.strip()
+    missing = text.isna()
+    period_time = text.str.extract(r"^PT(?:(\d+)M)?(\d+)(?:\.(\d)\d*)?S$", expand=True)
+    is_period = period_time[1].notna()
+    countdown = text.str.extract(r"^(\d+):(\d{2})(?:\.(\d))?$", expand=True)
+    is_countdown = countdown[0].notna()
+    unknown = ~(is_period | is_countdown | missing)
+    if unknown.any():
+        sample = text[unknown].iloc[0]
+        raise ValueError(f"clock {sample!r} is not a period time")
+
+    formatted = _countdown_text(period_time[0], period_time[1], period_time[2])
+    already = _countdown_text(countdown[0], countdown[1], countdown[2])
+    result = pd.Series(pd.NA, index=clock.index, dtype="string")
+    result = result.mask(is_period, formatted)
+    return result.mask(is_countdown, already)
+
+
+def _countdown_text(minutes, seconds, tenth) -> pd.Series:
+    minute_number = pd.to_numeric(minutes, errors="coerce").fillna(0).astype("int64")
+    second_number = pd.to_numeric(seconds, errors="coerce").fillna(0).astype("int64")
+    body = minute_number.astype(str) + ":" + second_number.astype(str).str.zfill(2)
+    fraction = tenth.fillna("0").astype("string")
+    return body.mask(fraction.ne("0"), body + "." + fraction)
 
 
 def _require_columns(frame: pd.DataFrame, columns: tuple[str, ...], label: str) -> None:
@@ -225,13 +261,24 @@ def _tenths(value) -> int:
     return int(round(float(value)))
 
 
-def _elapsed_tenths(game_id: str, period, clock) -> int:
-    match = _CLOCK.fullmatch(str(clock).strip())
+def _remaining_tenths(clock) -> int | None:
+    text = str(clock).strip()
+    match = _CLOCK.fullmatch(text)
+    if match is not None:
+        minutes = int(match.group(1) or 0)
+        seconds = float(match.group(2))
+        return int(round(minutes * 600 + seconds * 10))
+    match = _COUNTDOWN.fullmatch(text)
     if match is None:
+        return None
+    tenth = int(match.group(3) or 0)
+    return int(match.group(1)) * 600 + int(match.group(2)) * 10 + tenth
+
+
+def _elapsed_tenths(game_id: str, period, clock) -> int:
+    remaining = _remaining_tenths(clock)
+    if remaining is None:
         raise ValueError(f"{game_id} substitution clock {clock!r} is not a period time")
-    minutes = int(match.group(1) or 0)
-    seconds = float(match.group(2))
-    remaining = int(round(minutes * 600 + seconds * 10))
     period_number = int(period)
     if period_number < 1:
         raise ValueError(f"{game_id} substitution period {period!r} is not positive")
