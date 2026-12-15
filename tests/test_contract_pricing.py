@@ -263,3 +263,34 @@ def test_price_scraped_odds_reads_all_books_and_honors_cutoff(engine, tmp_path):
         "unsupported player stat: blocks"
     }
     assert board.attrs["missing_books"] == []
+    assert board.attrs["as_of"] == "2026-12-13T17:59:00-08:00"
+
+
+def test_price_scraped_odds_without_cutoff_uses_latest_slate_snapshot(engine, tmp_path):
+    game = {
+        "name": "New Orleans Pelicans @ Sacramento Kings",
+        "scheduled": "2026-12-14T02:00:00Z",
+    }
+    folder = tmp_path / "pinnacle" / "nba"
+    for stamp, line, fetched in [
+        ("2026-12-13_120000", 18, "2026-12-13T20:00:00Z"),
+        ("2026-12-13_174500", 20, "2026-12-14T01:45:00Z"),
+        ("2026-12-14_090000", 30, "2026-12-14T17:00:00Z"),
+    ]:
+        prop = {
+            "player": "Test Player",
+            "stat": "Points",
+            "line": line,
+            "over": {"american": -110},
+        }
+        write_snapshot(
+            folder / f"pinnacle_nba_{stamp}_props.parquet",
+            {"fetched_at": fetched, "games": [{**game, "props": [prop]}]},
+        )
+
+    board = engine.price_scraped_odds(tmp_path, slate_date="2026-12-13")
+
+    pinnacle = board.loc[board["book"].eq("pinnacle")]
+    assert set(pinnacle["line"]) == {20}
+    assert set(pinnacle["snapshot"]) == {"pinnacle_nba_2026-12-13_174500_props.parquet"}
+    assert pd.Timestamp(board.attrs["as_of"]).tzinfo is not None

@@ -225,25 +225,34 @@ class ContractPricingEngine:
         props_root: str | Path,
         *,
         slate_date: str,
-        as_of: str,
+        as_of: str | None = None,
     ) -> pd.DataFrame:
         """Price the latest local board per feed on the cutoff's archive date.
 
-        Supply a pre-tip cutoff. Props without event metadata (including
-        pick'em) are matched by roster name only. Pick'em prices are model
-        estimates for single selections, not quotes for multi-pick entries.
+        Supply a pre-tip cutoff. With ``as_of=None`` the cutoff is now and the
+        archive date is the slate date, so the newest saved snapshot per feed
+        is used even if it was scraped after tip. The cutoff used is stored in
+        ``attrs["as_of"]``. Props without event metadata (including pick'em)
+        are matched by roster name only. Pick'em prices are model estimates
+        for single selections, not quotes for multi-pick entries.
         """
-        slate = date.fromisoformat(slate_date).isoformat()
-        cutoff = datetime.fromisoformat(as_of)
-        if cutoff.utcoffset() is None:
-            raise ValueError("as_of must include a timezone offset")
+        slate_day = date.fromisoformat(slate_date)
+        slate = slate_day.isoformat()
+        if as_of is None:
+            cutoff = datetime.now(_ARCHIVE_TZ).replace(microsecond=0)
+            archive_day = slate_day
+        else:
+            cutoff = datetime.fromisoformat(as_of)
+            if cutoff.utcoffset() is None:
+                raise ValueError("as_of must include a timezone offset")
+            archive_day = cutoff.astimezone(_ARCHIVE_TZ).date()
         rows, missing_books = [], []
         cache = {}
         root = Path(props_root)
         for book, suffixes in _BOARD_FILES.items():
             found = False
             for suffix in suffixes:
-                snapshot = _latest_snapshot(root, book, suffix, cutoff)
+                snapshot = _latest_snapshot(root, book, suffix, archive_day, cutoff)
                 if snapshot is None:
                     continue
                 found = True
@@ -310,6 +319,7 @@ class ContractPricingEngine:
             ],
         ).drop_duplicates()
         board.attrs["missing_books"] = missing_books
+        board.attrs["as_of"] = cutoff.isoformat()
         return board
 
     def _offers(self, book: str, slate: str, payload: dict):
@@ -368,8 +378,7 @@ def _pickem_offers(book: str, payload: dict):
             }
 
 
-def _latest_snapshot(root: Path, book: str, suffix: str, cutoff: datetime):
-    day = cutoff.astimezone(_ARCHIVE_TZ).date()
+def _latest_snapshot(root: Path, book: str, suffix: str, day: date, cutoff: datetime):
     directory = root / ("underdogs" if book == "underdog" else book) / "nba"
     pattern = f"{book}_nba_{day}_??????{suffix}"
     for path in reversed(snapshot_paths(directory, pattern)):
