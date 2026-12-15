@@ -14,8 +14,7 @@ This covers every part of the engine as of 2026-12-13: Possessions, Minutes/Rota
 | 2 | Minutes variance per simulation | SimulateGame / Rotations | Fixed minutes make player stat ranges too narrow, so over/under probabilities are overconfident | S |
 | 3 | Opponent defense in shooting and turnovers | Scoring | Every team currently shoots the same against the best and worst defenses | S–M |
 | 4 | Home-court advantage | Scoring / SimulateGame | Worth a couple of points per game; currently zero | S |
-| 5 | With/without usage when a player is out | Usage | Injuries are the main reason projections change day to day; redistribution is currently proportional | M |
-| 6 | Blowouts and end-of-game behavior | SimulateGame | Starters play full minutes in blowouts; overtime is too rare and margins too wide | M–L |
+| 5 | Blowouts and end-of-game behavior | SimulateGame | Starters play full minutes in blowouts; overtime is too rare and margins too wide | M–L |
 
 ## Assumptions to verify on your real data
 
@@ -37,22 +36,19 @@ These were tested only on synthetic data. Check each once:
 
 ### Known limitations
 
-- **Pace formula:** expected pace is `pace_A × pace_B / league`, with each team's pace as a recency-weighted average of its games. Offensive pace (how fast a team plays) isn't separated from defensive pace (how fast it makes opponents play).
-- **No early-season shrinkage:** with few games played, team pace is noisy and isn't blended with last season or the league average.
+- **Pace formula:** expected pace is `pace_A × pace_B / league`, with each team's pace as a recency-weighted average of its games. Offensive pace (how fast a team plays) isn't separated from defensive pace (how fast it makes opponents play). For the possession count this doesn't matter: both teams get about the same number of possessions, so a game's count depends only on each team's offensive plus defensive tempo, which gamelog pace already measures. The split only matters for how long each team's possessions last.
+- **Early-season shrinkage is toward the current league pace only:** each team's pace is blended with league pace using 5 pseudo-games (`prior_games`). Last season's team pace isn't used, so a team that kept its style still starts near the league average.
 - **No game-context adjustments:** rest, back-to-backs, playoffs and home/away aren't accounted for.
-- **No injury effect on pace:** a missing tempo-setter doesn't change the projection.
-- **Game-to-game variation:** it's a symmetric normal with a fixed SD (4.5), not one measured from your backtest. `SimulateGame.pace_sd` has to be kept in sync with `Possessions.sd` by hand.
+- **Roster effect on pace is small and season-to-date:** `expected(..., minutes_a=, minutes_b=)` shifts each team's pace by its players' on-court pace minus team pace, weighted by projected minutes and shrunk with 100 pseudo-minutes (`prior_minutes`). Even with actual minutes it cut walk-forward MAE by only 0.02–0.04 in 2024-25 and 2025-26, and not at all in 2026-27 through 12-12. On-court pace isn't adjusted for teammates or opponents.
+- **Game-to-game variation:** a symmetric normal. `Possessions.backtest()` sets `sd` to the walk-forward residual SD (actual pace minus predicted pace). Until that runs, `sd` stays 4.0, about the 2026-27 residual of 3.78. Pass `pace_sd=possessions.sd` into `SimulateGame`.
 - **Recency is measured in games, not days:** the half-life counts games, so a long injury absence doesn't age a team's data.
 
 ### Additions, highest ROI first
 
 | # | Addition | Why | Effort |
 |---|---|---|---|
-| 1 | Backtest predicted vs actual possessions (MAE, residual SD), and set `pace_sd` from the residuals | Calibrates the noise every simulation uses | S |
-| 2 | Early-season shrinkage toward last season or league pace | Removes the biggest errors in the first month | S |
-| 3 | Separate offensive and defensive pace (seconds per possession for and against, from play-by-play) | Better matchups for teams with a fast offense but slow defense, or the reverse | M |
-| 4 | Roster-aware pace: adjust for who's playing, using on/off pace from lineups | Captures tempo changes when key players sit | M |
-| 5 | Rest, back-to-back and playoff adjustments | Real effects, but small | S |
+| 1 | Rest, back-to-back and playoff adjustments | Real effects, but small | S |
+| 2 | Separate offensive and defensive pace (seconds per possession for and against, from play-by-play). Do this only after SimulateGame has a game clock (section 7, item 5) | Doesn't change the possession count; it gives possession lengths, which a game clock needs for blowout and end-of-game timing. Play-by-play currently stops before the gamelogs, so recent games would need a fallback | M |
 
 ## 2. Minutes and Rotations (your code)
 
@@ -60,10 +56,10 @@ I haven't seen this code. These are limitations of how SimulateGame uses its out
 
 ### Known limitations
 
-- Minutes are fixed in every simulation. Real starters' minutes vary by several minutes from game to game, so simulated player stat ranges come out too narrow.
+- Minutes are drawn each simulation from walk-forward model residuals, but those residuals only cover games a player appeared in. The chance of not playing comes from an optional `play_prob` column on the rotation, which nothing fills yet, so every listed player plays unless `play_prob` is set.
 - **No blowout adjustment:** starters don't sit in lopsided games.
 - **No foul trouble or in-game injuries.**
-- **Overtime minutes are shared proportionally:** in reality, starters play most of overtime.
+- **Overtime minutes follow regulation minutes to the 20th power** (`minutes/overtime.py`), which in practice gives each period to the five heaviest-minute players, with nobody over 5 minutes a period. Fit on 2021-22 to 2025-26 play-by-play; on the 2026-27 holdout the error is 1.81 minutes per lineup slot, against 3.14 for the old proportional share. Overtime possessions use the overtime five for plays, assists and rebounds.
 
 ### Additions, highest ROI first
 
@@ -78,7 +74,7 @@ I haven't seen this code. These are limitations of how SimulateGame uses its out
 
 ### Known limitations
 
-- **Injury redistribution is proportional:** when a player is out, everyone else's usage scales up by the same percentage. In reality the second option takes most of the star's shots.
+- **Injury redistribution is proportional:** when a player is out, everyone else's usage scales up by the same percentage.
 - **Box-score estimate of on-court plays:** box-score mode assumes the team's plays are spread evenly over a player's minutes. Play-by-play mode fixes this, but depends on matching lineup names to the box score.
 - **No garbage-time filter:** mop-up minutes inflate bench players' usage.
 - **Flat prior:** everyone is pulled toward 20% usage, and new players start at 20%, regardless of role.
@@ -89,10 +85,9 @@ I haven't seen this code. These are limitations of how SimulateGame uses its out
 
 | # | Addition | Why | Effort |
 |---|---|---|---|
-| 1 | With/without usage from play-by-play lineups: measure how each teammate's usage changes with a star off the floor, shrunk toward the current estimate | The biggest accuracy gain on injury days | M |
-| 2 | Garbage-time filter: drop plays late in games with large margins | Cleaner bench usage | S |
-| 3 | Role-based priors (by minutes tier or position) and last-season carryover | Better numbers for new and low-minute players | S |
-| 4 | Lineup-aware play selection: pick among the five on the floor | Needs a substitution model; large change | L |
+| 1 | Garbage-time filter: drop plays late in games with large margins | Cleaner bench usage | S |
+| 2 | Role-based priors (by minutes tier or position) and last-season carryover | Better numbers for new and low-minute players | S |
+| 3 | Lineup-aware play selection: pick among the five on the floor | Needs a substitution model; large change | L |
 
 ## 4. Scoring
 
