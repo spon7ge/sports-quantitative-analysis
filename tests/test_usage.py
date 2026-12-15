@@ -41,3 +41,31 @@ def test_from_logs_reads_the_player_gamelog_loader():
 
     assert 1641705 in rates.index
     assert rates.between(0, 1).all()
+
+
+def test_built_player_game_counts_replace_the_minutes_estimate():
+    counts = pd.DataFrame(
+        {
+            "game_id": ["g1", "g1"],
+            "player_id": [1, 2],
+            "plays": [10.0, 2.0],
+            "on_court_plays": [20.0, 20.0],
+        }
+    )
+
+    usage = Usage(_box(), pbp=counts)
+    raw = usage.box.set_index("player_id")
+
+    assert raw.loc[1, "plays"] == 10
+    assert raw.loc[2, "on_court_plays"] == 20
+    # Box score would give player 1 about 20 / 48 of a shared play total, not 10 of 20.
+    assert raw.loc[1, "plays"] != raw.loc[1, "fga"] + 0.44 * raw.loc[1, "fta"] + raw.loc[1, "tov"]
+
+
+def test_from_logs_reads_built_player_game_on_court_plays():
+    usage = Usage.from_logs("2026-27")
+    box = usage.box
+    team = box.groupby(["game_id", "team_id"])[["plays", "min"]].transform("sum")
+    estimate = team["plays"] * box["min"] / (team["min"] / 5)
+
+    assert (box["on_court_plays"] - estimate).abs().gt(1e-6).any()

@@ -5,17 +5,70 @@ import warnings
 import numpy as np
 import pandas as pd
 from game_simulation_engine.data.loaders import load_playerlogs
+from game_simulation_engine.data.loaders_helpers import built_season_file
 
 LEAGUE_USAGE = 0.20
 LINEUP = [f"player_{i}" for i in range(1, 6)]
 
 _BOX_COLUMNS = ["game_id", "game_date", "team_id", "player_id", "player_name", "min", "fga", "fta", "tov"]
+_PLAYER_GAME_COLUMNS = [
+    "gameId",
+    "player_id",
+    "fga",
+    "fta",
+    "tov",
+    "on_fga",
+    "on_fta",
+    "on_tov",
+    "has_pbp",
+    "lineup_suspect",
+]
 
 
 def _name_key(name):
     """'Luka Dončić' and 'Luka Doncic', 'P.J. Washington' and 'PJ Washington' map to the same key."""
     ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
     return re.sub(r"[^a-z]", "", ascii_name.lower())
+
+
+def load_built_usage(season):
+    """Plays and on-court plays from built player_game.parquet, or None when that file is absent.
+
+    Official field goals, free throws, and turnovers are the plays. on_fga, on_fta,
+    and on_tov are the same events while the player was on the floor. Games with no
+    play-by-play, or a lineup that disagrees with the box score by more than half
+    a minute, are left out.
+    """
+    path = built_season_file(season, "player_game.parquet")
+    if not path.is_file():
+        return None
+    frame = pd.read_parquet(path, columns=_PLAYER_GAME_COLUMNS)
+    missing = [column for column in _PLAYER_GAME_COLUMNS if column not in frame.columns]
+    if missing:
+        raise ValueError(f"{path.name} is missing {', '.join(missing)}")
+    usable = frame["has_pbp"].fillna(False) & ~frame["lineup_suspect"].fillna(False)
+    skipped = sorted(set(frame.loc[~usable, "gameId"].astype(str)))
+    if skipped:
+        warnings.warn(
+            f"{len(skipped)} games have no usable play-by-play lineup, e.g. {skipped[:5]}"
+        )
+    frame = frame.loc[usable].copy()
+    counts = pd.DataFrame(
+        {
+            "game_id": frame["gameId"].astype(str),
+            "player_id": pd.to_numeric(frame["player_id"], errors="coerce"),
+            "plays": frame["fga"] + 0.44 * frame["fta"] + frame["tov"],
+            "on_court_plays": frame["on_fga"] + 0.44 * frame["on_fta"] + frame["on_tov"],
+        }
+    )
+    counted = counts["on_court_plays"].gt(0) & counts["player_id"].notna()
+    if (~counted).any():
+        warnings.warn(
+            f"{(~counted).sum()} player-games have no on-court plays in {path.name}"
+        )
+    counts = counts.loc[counted]
+    counts["player_id"] = counts["player_id"].astype(int)
+    return counts.groupby(["game_id", "player_id"], as_index=False)[["plays", "on_court_plays"]].sum()
 
 
 def pbp_plays(pbp, box):
@@ -64,8 +117,9 @@ class Usage:
         """
         box: one row per player per game from load_playerlogs, with
              game_id, game_date, team_id, player_id, player_name, min, fga, fta, tov.
-        pbp: optional play-by-play with lineup columns; when given, plays and on-court plays are
-             counted exactly instead of estimated from the box score
+        pbp: optional play-by-play. A frame with plays and on_court_plays (built
+             player_game.parquet) is used directly. An event feed is counted in pbp_plays.
+             Either replaces the box-score estimate of on-court plays.
         half_life: games until a game's weight halves
         prior_minutes: minutes of league-average usage blended in, so low-minute players aren't extreme
         """
@@ -74,22 +128,47 @@ class Usage:
 
         box = box[box["min"] > 0].copy()
         box["game_date"] = pd.to_datetime(box["game_date"])
+        box["game_id"] = box["game_id"].astype(str)
+        box["player_id"] = pd.to_numeric(box["player_id"], errors="coerce").astype(int)
         if pbp is None:
             box["plays"] = box["fga"] + 0.44 * box["fta"] + box["tov"]
             team = box.groupby(["game_id", "team_id"])[["plays", "min"]].transform("sum")
             box["on_court_plays"] = team["plays"] * box["min"] / (team["min"] / 5)
         else:
-            box = box.merge(pbp_plays(pbp, box), on=["game_id", "player_id"])
+            if {"plays", "on_court_plays"} <= set(pbp.columns):
+                counts = pbp
+            else:
+                counts = pbp_plays(pbp, box)
+            counts = counts.copy()
+            counts["game_id"] = counts["game_id"].astype(str)
+            counts["player_id"] = pd.to_numeric(counts["player_id"], errors="coerce").astype(int)
+            missing_games = sorted(set(box["game_id"]) - set(counts["game_id"]))
+            if missing_games:
+                warnings.warn(
+                    f"{len(missing_games)} box games have no play-by-play, e.g. {missing_games[:5]}"
+                )
+            box = box.merge(counts[["game_id", "player_id", "plays", "on_court_plays"]], on=["game_id", "player_id"])
+            if box.empty:
+                raise ValueError("no play-by-play game_id/player_id matches the box; check id formats")
         self.box = box.sort_values("game_date")
 
     @classmethod
     def from_logs(cls, season=None, **kwargs):
-        """Build from load_playerlogs. Pass season='2026-27' to keep one season, pbp=... to count from play-by-play."""
+        """Build from load_playerlogs.
+
+        Pass season='2026-27' to keep one season. A season with
+        data/PlayByPlay/built/sXX/player_game.parquet uses those on-court plays.
+        Pass pbp=None to stay on the box score, or pbp=frame to supply another feed.
+        """
         logs = load_playerlogs()
         if season is not None:
             logs = logs[logs["season_year"].eq(season)]
             if logs.empty:
                 raise ValueError(f"no player gamelogs for {season}")
+            if "pbp" not in kwargs:
+                counts = load_built_usage(season)
+                if counts is not None:
+                    kwargs["pbp"] = counts
         return cls(logs.loc[:, _BOX_COLUMNS], **kwargs)
 
     def player_usage(self, before=None):
