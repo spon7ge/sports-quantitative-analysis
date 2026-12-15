@@ -1,27 +1,92 @@
 import bisect
+import warnings
 
 import numpy as np
 import pandas as pd
 from game_simulation_engine.data.loaders import load_playerlogs
+from game_simulation_engine.data.loaders_helpers import built_season_file
 from game_simulation_engine.scoring.scoring import BOX_SHOTS, POINTS, ZONE_SHOTS, ZONES
 
 SHOTS = ZONE_SHOTS + BOX_SHOTS
 PRIORS = {"minutes": 50, "makes": 30}
 
 _BOX_COLUMNS = ["game_id", "game_date", "team_id", "player_id", "min", "fgm", "ast"]
+_EVENT_COLUMNS = ["gameId", "player_id", "actionType", "shotArea", "assist_id"]
+
+
+def _actor_column(pbp):
+    """events.parquet stores the shooter in player_id. Older feeds only have personId."""
+    if "player_id" in pbp.columns:
+        return "player_id"
+    if "personId" in pbp.columns:
+        return "personId"
+    raise ValueError("play-by-play needs player_id or personId")
+
+
+def load_built_assists(season):
+    """Built events with assist_id, or None when that file is absent.
+
+    from_logs does not call this. Assist rates stay on the box score for now.
+
+    qa_report.parquet marks games whose descriptions are too bare to trust.
+    Those games are dropped before the assist id is used.
+    """
+    path = built_season_file(season, "events.parquet")
+    if not path.is_file():
+        return None
+    events = pd.read_parquet(path, columns=_EVENT_COLUMNS)
+    missing = [column for column in _EVENT_COLUMNS if column not in events.columns]
+    if missing:
+        raise ValueError(f"{path.name} is missing {', '.join(missing)}")
+    qa_path = built_season_file(season, "qa_report.parquet")
+    if not qa_path.is_file():
+        return events
+    qa = pd.read_parquet(qa_path, columns=["gameId", "assists_usable"])
+    bad = set(qa.loc[~qa["assists_usable"].astype(bool), "gameId"].astype(str))
+    if bad:
+        n = len(bad)
+        game = "game has" if n == 1 else "games have"
+        warnings.warn(
+            f"{n} {game} unusable assist text, e.g. {sorted(bad)[:5]}; dropping them"
+        )
+        events = events.loc[~events["gameId"].astype(str).isin(bad)]
+    return events
 
 
 def pbp_assisted_counts(pbp):
-    """Made and assisted field goals by game, player, and shot type."""
+    """Made and assisted field goals by game, player, and shot type.
+
+    Built events mark the passer in assist_id. An older feed is read from the
+    made-shot description. A game whose descriptions never contain an assist is
+    dropped, because bare text such as "Cutting Dunk Shot" would otherwise
+    count every make as unassisted.
+    """
     zone = pbp["shotArea"].map(ZONES)
-    fg_type = zone.map({z: f"fg{POINTS[z]}" for z in ZONE_SHOTS})
     made = (pbp["actionType"] == "Made Shot") & zone.notna()
-    assisted = made & pbp["description"].str.contains(r"\d+ AST\)", na=False)
-    if not assisted.any():
-        raise ValueError(
-            "no made shot description contains an assist like "
-            "'(Holiday 1 AST)'; check the description format"
-        )
+    actor = _actor_column(pbp)
+    if "assist_id" in pbp.columns:
+        assisted = made & pd.to_numeric(pbp["assist_id"], errors="coerce").fillna(0).gt(0)
+    else:
+        assisted = made & pbp["description"].str.contains(r"\d+ AST\)", na=False)
+        stripped = set(pbp.loc[made, "gameId"]) - set(pbp.loc[assisted, "gameId"])
+        if stripped:
+            pbp = pbp.loc[~pbp["gameId"].isin(stripped)]
+            zone = pbp["shotArea"].map(ZONES)
+            made = (pbp["actionType"] == "Made Shot") & zone.notna()
+            assisted = made & pbp["description"].str.contains(r"\d+ AST\)", na=False)
+            if assisted.any():
+                n = len(stripped)
+                game = "game" if n == 1 else "games"
+                warnings.warn(
+                    f"{n} {game} have made shots but no assist text, "
+                    f"e.g. {sorted(stripped)[:5]}; dropping them"
+                )
+        if not assisted.any():
+            raise ValueError(
+                "no made shot description contains an assist like "
+                "'(Holiday 1 AST)'; check the description format"
+            )
+    fg_type = zone.map({z: f"fg{POINTS[z]}" for z in ZONE_SHOTS})
 
     flags = {}
     for s in SHOTS:
@@ -31,10 +96,13 @@ def pbp_assisted_counts(pbp):
     counts = (
         pd.DataFrame(flags)
         .astype(int)
-        .groupby([pbp["gameId"], pbp["personId"]])
+        .groupby([pbp["gameId"], pbp[actor]])
         .sum()
     )
-    return counts.rename_axis(["game_id", "player_id"]).reset_index()
+    counts = counts.rename_axis(["game_id", "player_id"]).reset_index()
+    counts["game_id"] = counts["game_id"].astype(str)
+    counts["player_id"] = pd.to_numeric(counts["player_id"], errors="coerce").astype(int)
+    return counts
 
 
 class Assists:
@@ -44,8 +112,9 @@ class Assists:
         """
         box: one row per player per game from load_playerlogs, with
              game_id, game_date, team_id, player_id, min, fgm, ast.
-        pbp: optional play-by-play; when given, assisted chance depends on
-             the shooter and shot type, read from the made shot's description
+        pbp: optional play-by-play. Built events use assist_id. An older feed
+             reads the assist from the made shot's description. Either way,
+             assisted chance depends on the shooter and shot type.
         half_life: games until a game's weight halves
         priors: overrides for PRIORS: minutes of league-average assist rate
                 and made shots of league-average assisted rate
@@ -56,6 +125,8 @@ class Assists:
 
         box = box[box["min"] > 0].copy()
         box["game_date"] = pd.to_datetime(box["game_date"])
+        box["game_id"] = box["game_id"].astype(str)
+        box["player_id"] = pd.to_numeric(box["player_id"], errors="coerce").astype(int)
         team_fgm = box.groupby(["game_id", "team_id"])["fgm"].transform("sum")
         box["chances"] = (team_fgm - box["fgm"]) * box["min"] / 48
         if self.pbp:
@@ -77,7 +148,12 @@ class Assists:
 
     @classmethod
     def from_logs(cls, season=None, **kwargs):
-        """Build from logs, optionally filtered by season."""
+        """Build from load_playerlogs.
+
+        Pass season='2026-27' to keep one season. Assist chance stays on the
+        box score for now, so a make's assisted rate is the rotation's assist
+        share rather than a shot-type rate from play-by-play.
+        """
         logs = load_playerlogs()
         if season is not None:
             logs = logs[logs["season_year"].eq(season)]
