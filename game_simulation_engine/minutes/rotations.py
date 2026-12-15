@@ -11,10 +11,10 @@ class Rotations:
     def __init__(
         self, team_abbr, predictions, logs, stints, as_of=None, n_games=15, season=None
     ):
-        """predictions: {player_id: minutes}. logs: h.load_logs() or load_playerlogs().
-        stints: h.build_stints(). as_of: game date; only games before it are used."""
+        """predictions: {player_id: minutes}. logs: load_playerlogs().
+        stints: h.load_built_stints() or h.build_stints(). as_of: game date; only games before it are used."""
         logs = logs.copy()
-        # load_playerlogs leaves game_date as text. load_logs already parsed it.
+        # load_playerlogs leaves game_date as text.
         logs["game_date"] = pd.to_datetime(logs["game_date"])
         if as_of is not None:
             logs = logs[logs["game_date"] < pd.Timestamp(as_of)]
@@ -126,15 +126,3 @@ class Rotations:
                 if df.at[pid, "model_min"] < 1:
                     df.at[pid, "model_min"] = 8.0
         return chosen
-
-    def quarter_stints(self, last_n=5):
-        """Average player minutes by period over recent play-by-play games."""
-        have = set(self.stints["game_id"])
-        ids = [g for g in self.game_ids if g in have][:last_n]
-        if not ids:
-            return pd.DataFrame()
-        rows = h.player_stints(self.stints[self.stints["game_id"].isin(ids)])
-        table = rows.pivot_table(
-            index="player_id", columns="period", values="min", aggfunc="sum"
-        )
-        return (table / len(ids)).fillna(0).round(1)

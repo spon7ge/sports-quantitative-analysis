@@ -5,13 +5,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from game_simulation_engine.data.loaders_helpers import SNAPSHOT_NAME
+from game_simulation_engine.data.loaders_helpers import SNAPSHOT_NAME, built_season_file
 
 _STINT_COLUMNS = ["game_id", "team_id", "period", "lineup", "min", "plus_minus"]
 
 OUT_BADGES = {"out", "ofs"}  # only these are removed from the model
 HOME = [f"player_{i}" for i in range(1, 6)]
 AWAY = [f"opp_player_{i}" for i in range(1, 6)]
+BUILT_HOME = [f"home_{i}_id" for i in range(1, 6)]
+BUILT_AWAY = [f"away_{i}_id" for i in range(1, 6)]
 
 
 def norm_name(name):
@@ -21,17 +23,23 @@ def norm_name(name):
     return " ".join(w for w in text.split() if w not in {"jr", "sr", "ii", "iii", "iv"})
 
 
-# ---------- loading ----------
-def load_logs(path):
-    cols = ["game_id", "game_date", "team_id", "team_abbreviation", "player_id",
-            "player_name", "min", "start_position", "team_plus_minus"]
-    logs = pd.read_parquet(path, columns=cols)
-    logs["game_date"] = pd.to_datetime(logs["game_date"])
-    return logs.astype({"team_id": int, "player_id": int})
-
-
+# ---------- stints ----------
 def _empty_stints():
     return pd.DataFrame(columns=_STINT_COLUMNS)
+
+
+def _remaining_seconds(clock: pd.Series) -> pd.Series:
+    """Seconds left in the period. ``12:00`` and ``PT12M00.00S`` are the same."""
+    text = clock.astype("string").str.strip()
+    period_time = text.str.extract(r"PT(\d+)M([\d.]+)S")
+    countdown = text.str.extract(r"^(\d+):(\d+(?:\.\d+)?)$")
+    minutes = pd.to_numeric(period_time[0], errors="coerce").fillna(
+        pd.to_numeric(countdown[0], errors="coerce")
+    )
+    seconds = pd.to_numeric(period_time[1], errors="coerce").fillna(
+        pd.to_numeric(countdown[1], errors="coerce")
+    )
+    return minutes.fillna(0) * 60 + seconds
 
 
 def build_stints(pbp, logs):
@@ -41,8 +49,7 @@ def build_stints(pbp, logs):
     if pbp.empty:
         return _empty_stints()
     d = pbp.copy()
-    t = d["clock"].str.extract(r"PT(\d+)M([\d.]+)S").astype(float)
-    d["sec"] = t[0] * 60 + t[1]
+    d["sec"] = _remaining_seconds(d["clock"])
     d = d.sort_values(["gameId", "period", "sec", "actionId"], ascending=[True, True, False, True])
 
     # running score -> points (home minus away) scored on each row
@@ -92,6 +99,92 @@ def build_stints(pbp, logs):
         return _empty_stints()
     keys = ["game_id", "team_id", "period", "lineup"]
     return pd.concat(frames).groupby(keys, as_index=False)[["min", "plus_minus"]].sum()
+
+
+def stints_from_built(stints, team_games):
+    """Rotation stints from built stints.parquet plus team points.
+
+    The file already has each five, the period, and the seconds. The point
+    margin is the change in the home lead from this stint to the next, and the
+    last stint of a game closes on the final score in team_game.parquet.
+    """
+    required = [
+        "gameId",
+        "period",
+        "home_team_id",
+        "away_team_id",
+        "start",
+        "seconds",
+        "start_margin_home",
+        *BUILT_HOME,
+        *BUILT_AWAY,
+    ]
+    missing = [column for column in required if column not in stints.columns]
+    if missing:
+        raise ValueError(f"stints missing {', '.join(missing)}")
+    for column in ("gameId", "side", "pts"):
+        if column not in team_games.columns:
+            raise ValueError(f"team_game missing {column}")
+    if stints.empty:
+        return _empty_stints()
+
+    ordered = stints.sort_values(
+        ["gameId", "start", "stint_id"] if "stint_id" in stints.columns else ["gameId", "start"]
+    ).reset_index(drop=True)
+    home_pts = (
+        team_games.loc[team_games["side"].eq("h"), ["gameId", "pts"]]
+        .drop_duplicates("gameId")
+        .set_index("gameId")["pts"]
+    )
+    away_pts = (
+        team_games.loc[team_games["side"].eq("v"), ["gameId", "pts"]]
+        .drop_duplicates("gameId")
+        .set_index("gameId")["pts"]
+    )
+    final = (home_pts - away_pts).reindex(ordered["gameId"].unique())
+    uncovered = final[final.isna()]
+    if not uncovered.empty:
+        sample = list(uncovered.index[:5])
+        raise ValueError(f"team_game has no final score for {len(uncovered)} games, e.g. {sample}")
+    next_margin = ordered.groupby("gameId", sort=False)["start_margin_home"].shift(-1)
+    home_margin = next_margin.fillna(ordered["gameId"].map(final)) - ordered["start_margin_home"]
+
+    frames = []
+    for ids, team_col, sign in (
+        (BUILT_HOME, "home_team_id", 1),
+        (BUILT_AWAY, "away_team_id", -1),
+    ):
+        lineup = [
+            tuple(sorted(int(player) for player in five))
+            for five in ordered[ids].itertuples(index=False, name=None)
+        ]
+        frames.append(
+            pd.DataFrame(
+                {
+                    "game_id": ordered["gameId"].astype(str).to_numpy(),
+                    "team_id": ordered[team_col].to_numpy(),
+                    "period": ordered["period"].to_numpy(),
+                    "lineup": lineup,
+                    "min": ordered["seconds"].to_numpy() / 60,
+                    "plus_minus": sign * home_margin.to_numpy(),
+                }
+            )
+        )
+    return pd.concat(frames, ignore_index=True)
+
+
+def load_built_stints(season):
+    """data/PlayByPlay/built/s27/stints.parquet for season '2026-27', or None if it is absent."""
+    path = built_season_file(season, "stints.parquet")
+    if not path.is_file():
+        return None
+    teams = built_season_file(season, "team_game.parquet")
+    if not teams.is_file():
+        raise ValueError(f"{teams} is missing; stint margins need team points")
+    return stints_from_built(
+        pd.read_parquet(path),
+        pd.read_parquet(teams, columns=["gameId", "side", "pts"]),
+    )
 
 
 def player_stints(stints):
@@ -145,6 +238,24 @@ def load_rotowire(path, team_abbr, date=None, first_confirmed=False):
                 if side["status"] == "confirmed" or not first_confirmed:
                     return _news(side, snap["fetched_at"])
     raise ValueError(f"{team_abbr}: no usable lineup in the snapshot(s)")
+
+
+def load_rotowire_matchups(path, date):
+    """(away, home) for every game in the newest RotoWire snapshot from `date`.
+    Games whose teams aren't posted yet are skipped."""
+    files = sorted(
+        f
+        for f in Path(path).glob(f"rotowire_nba_{str(date)[:10]}_*.parquet")
+        if SNAPSHOT_NAME.match(f.name)
+    )
+    if not files:
+        raise ValueError(f"No RotoWire snapshots in {path} for {str(date)[:10]}")
+    snap = pd.read_parquet(files[-1]).iloc[0]
+    return [
+        (game["away"]["team"], game["home"]["team"])
+        for game in snap["games"]
+        if game["away"]["team"] and game["home"]["team"]
+    ]
 
 
 # ---------- analysis ----------

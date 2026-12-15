@@ -3,9 +3,11 @@ import pytest
 from game_simulation_engine.data.loaders_helpers import current_nba_season
 from game_simulation_engine.minutes.rotations_helper import (
     build_stints,
+    load_built_stints,
     load_rotowire,
     redistribute_vacated,
     scale_to_total,
+    stints_from_built,
 )
 from src.scrapers.snapshot_io import write_snapshot
 
@@ -46,6 +48,61 @@ def test_load_rotowire_uses_the_same_snapshot_names_as_the_lineup_loader(tmp_pat
     assert news["out"] == {"out starter"}
     assert news["questionable"] == {"maybe guy"}
     assert news["confirmed"] is True
+
+
+def test_built_stints_keep_both_lineups_and_the_margin_change():
+    stints = pd.DataFrame(
+        {
+            "stint_id": [1, 2],
+            "gameId": ["g1", "g1"],
+            "period": [1, 1],
+            "home_team_id": [10, 10],
+            "away_team_id": [20, 20],
+            "home_1_id": [1, 1],
+            "home_2_id": [2, 2],
+            "home_3_id": [3, 3],
+            "home_4_id": [4, 4],
+            "home_5_id": [5, 6],
+            "away_1_id": [11, 11],
+            "away_2_id": [12, 12],
+            "away_3_id": [13, 13],
+            "away_4_id": [14, 14],
+            "away_5_id": [15, 15],
+            "start": [0.0, 600.0],
+            "seconds": [600.0, 120.0],
+            "start_margin_home": [0, 4],
+        }
+    )
+    team_games = pd.DataFrame(
+        {
+            "gameId": ["g1", "g1"],
+            "side": ["h", "v"],
+            "pts": [110.0, 100.0],
+        }
+    )
+
+    built = stints_from_built(stints, team_games)
+
+    assert list(built.columns) == STINT_COLUMNS
+    home = built[built["team_id"] == 10]
+    assert home["min"].tolist() == [10.0, 2.0]
+    assert home["plus_minus"].tolist() == [4.0, 6.0]
+    assert home["lineup"].tolist()[1] == (1, 2, 3, 4, 6)
+    away = built[built["team_id"] == 20]
+    assert away["plus_minus"].tolist() == [-4.0, -6.0]
+    assert away["lineup"].tolist()[0] == (11, 12, 13, 14, 15)
+
+
+def test_load_built_stints_reads_s27_without_rebuilding_lineups():
+    built = load_built_stints("2026-27")
+
+    assert list(built.columns) == STINT_COLUMNS
+    assert built["game_id"].nunique() > 300
+    assert built["lineup"].map(len).eq(5).all()
+    margins = built.groupby(["game_id", "team_id"])["plus_minus"].sum()
+    assert margins.groupby("game_id").sum().abs().max() == pytest.approx(0)
+    minutes = built.groupby(["game_id", "team_id"])["min"].sum()
+    assert minutes.groupby("game_id").nunique().eq(1).all()
 
 
 def test_build_stints_on_empty_play_by_play_is_empty():
@@ -109,6 +166,33 @@ def test_build_stints_gives_each_team_the_period_and_the_final_margin():
         2: pytest.approx(-2),
     }
     assert 0 not in set().union(*stints["lineup"])
+
+
+def test_build_stints_reads_a_countdown_clock() -> None:
+    home = ["Home One", "Home Two", "Home Three", "Home Four", "Home Five"]
+    away = ["Away One", "Away Two", "Away Three", "Away Four", "Away Five"]
+    rows = [
+        _pbp_row(1, "12:00", "h", 1, home, away, 0, 0),
+        _pbp_row(2, "12:00", "v", 2, away, home, 0, 0),
+        _pbp_row(3, "0:00", "h", 1, home, away, 12, 10),
+    ]
+    logs = pd.DataFrame(
+        [
+            {"game_id": "g1", "team_id": 1, "player_id": 100 + i, "player_name": name}
+            for i, name in enumerate(home, start=1)
+        ]
+        + [
+            {"game_id": "g1", "team_id": 2, "player_id": 200 + i, "player_name": name}
+            for i, name in enumerate(away, start=1)
+        ]
+    )
+
+    stints = build_stints(pd.DataFrame(rows), logs)
+
+    assert stints.groupby("team_id")["min"].sum().to_dict() == {
+        1: pytest.approx(12),
+        2: pytest.approx(12),
+    }
 
 
 def test_project_accepts_the_gamelog_and_league_roster_already_used_in_simulator():
