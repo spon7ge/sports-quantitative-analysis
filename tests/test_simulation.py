@@ -1,6 +1,11 @@
 import numpy as np
 import pandas as pd
 from game_simulation_engine.assists.assists import Assists
+from game_simulation_engine.end_game.end_game import (
+    END_EDGES,
+    MAX_MARGIN,
+    EndGamePolicy,
+)
 from game_simulation_engine.minutes.minutes_distribution import MinutesDistribution
 from game_simulation_engine.possessions.possessions import Possessions
 from game_simulation_engine.rebounds.rebounds import Rebounds
@@ -78,6 +83,7 @@ def test_simulation_accepts_rotation_outputs_and_component_models():
     )
     possessions = Possessions.__new__(Possessions)
     possessions.half_life = 10
+    possessions.prior_games = 0
     possessions.logs = pd.DataFrame(
         {
             "TEAM_ABBREVIATION": ["HOM", "AWY"],
@@ -128,7 +134,8 @@ def test_simulation_accepts_rotation_outputs_and_component_models():
     assert set(players["player_id"]).isdisjoint({98, 99})
     assert len(games) == 10
     assert (games["home_poss"] >= 100).all()
-    assert games["home_poss"].equals(games["away_poss"])
+    # The last two minutes run on a clock, so one team can get the last possession.
+    assert (games["home_poss"] - games["away_poss"]).abs().le(1).all()
     player_points = players.groupby(["sim", "team"])["pts"].sum()
     assert player_points.xs("home", level="team").equals(
         games.set_index("sim")["home_pts"]
@@ -173,6 +180,260 @@ def test_simulation_accepts_rotation_outputs_and_component_models():
     dnp = players[players["player_id"].eq(6) & players["min"].eq(0)]
     assert not dnp.empty
     assert not dnp[["pts", "fga", "fta", "tov", "ast", "oreb", "dreb"]].to_numpy().any()
+
+
+def test_overtime_minutes_go_to_the_top_five_not_the_whole_rotation():
+    simulator, pace = _simulator()
+    rotation = pd.DataFrame(
+        {
+            "proj_min": [44.0] * 5 + [20.0],
+            "starter": [True] * 5 + [False],
+        },
+        index=pd.Index(range(1, 7), name="player_id"),
+    )
+    away = rotation.set_axis(pd.Index(range(7, 13), name="player_id"))
+
+    def fixed(side, player_ids, projected, rng):
+        return projected
+
+    players, games = simulator.run(
+        rotation, away, pace, n=400, before="2026-12-13", sample_minutes=fixed
+    )
+
+    ot_sims = games.loc[games["ot"].gt(0), ["sim", "ot"]]
+    assert not ot_sims.empty
+    home = players[players["team"].eq("home")].merge(ot_sims, on="sim")
+    bench = home[home["player_id"].eq(6)]
+    starters = home[home["player_id"].ne(6)]
+    np.testing.assert_allclose(bench["min"], 20.0, atol=0.01)
+    np.testing.assert_allclose(starters["min"], 44.0 + 5 * starters["ot"], atol=0.01)
+    totals = home.groupby("sim")["min"].sum()
+    np.testing.assert_allclose(totals, 240 + 25 * ot_sims.set_index("sim")["ot"])
+
+
+def test_both_teams_share_one_blowout_draw_that_moves_starter_minutes():
+    simulator, pace = _simulator(blowout_rate=0.5, blowout_cut=4.0)
+    rotation = pd.DataFrame(
+        {
+            "proj_min": [40.0] * 5 + [20.0, 20.0],
+            "starter": [True] * 5 + [False] * 2,
+        },
+        index=pd.Index(range(1, 8), name="player_id"),
+    )
+    away = rotation.set_axis(pd.Index(range(11, 18), name="player_id"))
+
+    players, games = simulator.run(rotation, away, pace, n=200, before="2026-12-13")
+
+    regulation = players.merge(games[["sim", "ot"]], on="sim").query("ot == 0")
+    first = regulation[regulation["player_id"].isin([1, 11])]
+    by_sim = first.pivot(index="sim", columns="team", values="min")
+    assert set(by_sim["home"].round(6)) == {38.0, 42.0}
+    np.testing.assert_allclose(by_sim["home"], by_sim["away"])
+    assert 0.3 < by_sim["home"].eq(38.0).mean() < 0.7
+    bench = regulation[regulation["player_id"].eq(6)]
+    assert set(bench["min"].round(6)) == {15.0, 25.0}
+
+
+def test_each_offense_shoots_against_the_other_teams_defense(monkeypatch):
+    simulator, pace = _simulator()
+    asked = []
+
+    def defense(team_id, before=None):
+        asked.append((team_id, before))
+        return {"fg2_pct": float(team_id)}
+
+    seen = []
+    original = simulator.scoring.draw_rates
+
+    def spy(posterior, rng, team_shock_sd=None, defense=None):
+        seen.append((posterior.player_ids[0], defense))
+        return original(posterior, rng, team_shock_sd=team_shock_sd)
+
+    monkeypatch.setattr(simulator.scoring, "defense", defense)
+    monkeypatch.setattr(simulator.scoring, "draw_rates", spy)
+    rotation = pd.DataFrame(
+        {
+            "proj_min": [40.0] * 5 + [40.0],
+            "starter": [True] * 5 + [False],
+            "team_id": [10] * 6,
+        },
+        index=pd.Index(range(1, 7), name="player_id"),
+    )
+    away = rotation.set_axis(pd.Index(range(7, 13), name="player_id")).assign(team_id=20)
+
+    simulator.run(rotation, away, pace, n=2, before="2026-12-13")
+
+    assert sorted(asked) == [(10, "2026-12-13"), (20, "2026-12-13")]
+    assert (1, {"fg2_pct": 20.0}) in seen
+    assert (7, {"fg2_pct": 10.0}) in seen
+
+
+def test_without_end_game_each_team_gets_exactly_the_pace_in_regulation():
+    simulator, pace = _simulator(end_game=None)
+    rotation, away = _six_man_rotations()
+
+    _, games = simulator.run(rotation, away, pace, n=30, before="2026-12-13")
+
+    regulation = games[games["ot"].eq(0)]
+    assert not regulation.empty
+    assert regulation["home_poss"].eq(100).all()
+    assert regulation["away_poss"].eq(100).all()
+
+
+def test_late_fouling_turns_the_final_two_minutes_into_free_throw_trips():
+    simulator, pace = _simulator(end_game=_policy(p_foul=1.0, foul_seconds=2.0))
+    rotation, away = _six_man_rotations()
+
+    players, games = simulator.run(rotation, away, pace, n=20, before="2026-12-13")
+
+    regulation = games.loc[games["ot"].eq(0), "sim"]
+    fta = players[players["sim"].isin(regulation)].groupby(["sim", "team"])["fta"].sum()
+    # 120 seconds of 2-second trips is 30 two-shot trips per team.
+    assert (fta >= 60).all()
+
+
+def test_end_game_policy_plays_the_last_two_minutes_on_a_clock():
+    simulator, pace = _simulator(end_game=_policy(seconds=30.0))
+    rotation, away = _six_man_rotations()
+
+    _, games = simulator.run(rotation, away, pace, n=30, before="2026-12-13")
+
+    regulation = games[games["ot"].eq(0)]
+    # 96 possessions each before the last two minutes, then four 30-second ones.
+    assert (regulation["home_poss"] + regulation["away_poss"]).eq(196).all()
+
+
+def test_each_simulated_game_draws_scoring_rates(monkeypatch):
+    simulator, pace = _simulator()
+    draws = {"n": 0}
+    original = simulator.scoring.draw_rates
+
+    def spy(posterior, rng, team_shock_sd=None, defense=None):
+        draws["n"] += 1
+        return original(posterior, rng, team_shock_sd=team_shock_sd)
+
+    monkeypatch.setattr(simulator.scoring, "draw_rates", spy)
+    rotation = pd.DataFrame(
+        {
+            "proj_min": [40.0] * 5 + [20.0],
+            "starter": [True] * 5 + [False],
+        },
+        index=pd.Index(range(1, 7), name="player_id"),
+    )
+    away = rotation.set_axis(pd.Index(range(7, 13), name="player_id"))
+
+    def fixed(side, player_ids, projected, rng):
+        return projected
+
+    simulator.run(
+        rotation, away, pace, n=3, before="2026-12-13", sample_minutes=fixed
+    )
+    assert draws["n"] == 6
+
+
+def _simulator(**options):
+    box = _box()
+    usage = Usage(
+        box[
+            [
+                "game_id",
+                "game_date",
+                "team_id",
+                "player_id",
+                "player_name",
+                "min",
+                "fga",
+                "fta",
+                "tov",
+            ]
+        ]
+    )
+    scoring = Scoring(
+        box[
+            [
+                "game_id",
+                "game_date",
+                "player_id",
+                "min",
+                "fgm",
+                "fga",
+                "fg3_m",
+                "fg3_a",
+                "ftm",
+                "fta",
+                "tov",
+            ]
+        ]
+    )
+    assists = Assists(
+        box[["game_id", "game_date", "team_id", "player_id", "min", "fgm", "ast"]],
+        priors={"minutes": 0},
+    )
+    rebounds = Rebounds(
+        box[
+            [
+                "game_id",
+                "game_date",
+                "team_id",
+                "player_id",
+                "min",
+                "oreb",
+                "dreb",
+                "fga",
+                "fgm",
+                "fta",
+                "ftm",
+            ]
+        ],
+        prior_minutes=0,
+    )
+    distribution = MinutesDistribution.from_predictions(
+        pd.DataFrame(
+            {
+                "starting": [1, 0],
+                "pred": [40.0, 20.0],
+                "min": [40.0, 20.0],
+                "game_date": pd.to_datetime(["2026-01-01", "2026-02-01"]),
+            }
+        ),
+        min_pool_size=1,
+    )
+    simulator = SimulateGame(
+        usage, scoring, assists, rebounds, distribution, pace_sd=0, seed=11, **options
+    )
+    return simulator, 100.0
+
+
+def _six_man_rotations():
+    rotation = pd.DataFrame(
+        {"proj_min": [40.0] * 6, "starter": [True] * 5 + [False]},
+        index=pd.Index(range(1, 7), name="player_id"),
+    )
+    return rotation, rotation.set_axis(pd.Index(range(7, 13), name="player_id"))
+
+
+def _policy(p_foul=0.0, p_three=0.4, seconds=15.0, foul_seconds=2.0):
+    edges = list(zip(END_EDGES[:-1], END_EDGES[1:]))
+    table = pd.DataFrame(
+        [
+            {
+                "margin": margin,
+                "low": low,
+                "high": high,
+                "p_foul": p_foul,
+                "p_three": p_three,
+                "seconds": seconds,
+                "foul_seconds": foul_seconds,
+                "n": 100,
+                "n_shots": 100,
+                "shift2": 0.0,
+                "shift3": 0.0,
+            }
+            for margin in range(-MAX_MARGIN - 1, MAX_MARGIN + 2)
+            for low, high in edges
+        ]
+    )
+    return EndGamePolicy(table)
 
 
 def _box():
