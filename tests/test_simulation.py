@@ -234,6 +234,22 @@ def test_both_teams_share_one_blowout_draw_that_moves_starter_minutes():
     assert set(bench["min"].round(6)) == {15.0, 25.0}
 
 
+def test_margin_reversion_tightens_margins_and_leaves_mean_total_alone():
+    rotation, away = _six_man_rotations()
+    independent, pace = _simulator(margin_reversion=0.0, seed=3)
+    coupled, _ = _simulator(seed=3)
+
+    _, wide = independent.run(rotation, away, pace, n=800, before="2026-12-13")
+    _, tight = coupled.run(rotation, away, pace, n=800, before="2026-12-13")
+
+    wide_margin = wide["home_pts"] - wide["away_pts"]
+    tight_margin = tight["home_pts"] - tight["away_pts"]
+    wide_total = wide["home_pts"] + wide["away_pts"]
+    tight_total = tight["home_pts"] + tight["away_pts"]
+    assert tight_margin.std() < wide_margin.std() - 0.5
+    assert abs(tight_total.mean() - wide_total.mean()) < 3.0
+
+
 def test_each_offense_shoots_against_the_other_teams_defense(monkeypatch):
     simulator, pace = _simulator()
     asked = []
@@ -398,8 +414,9 @@ def _simulator(**options):
         ),
         min_pool_size=1,
     )
+    options = {"pace_sd": 0, "seed": 11, **options}
     simulator = SimulateGame(
-        usage, scoring, assists, rebounds, distribution, pace_sd=0, seed=11, **options
+        usage, scoring, assists, rebounds, distribution, **options
     )
     return simulator, 100.0
 

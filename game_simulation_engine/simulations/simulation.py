@@ -13,8 +13,15 @@ from game_simulation_engine.minutes.overtime import (
     OT_MINUTES,
     overtime_period_minutes,
 )
+from game_simulation_engine.scoring.scoring import POINTS
 
 _FITTED = object()
+# Logit make-rate pull per point of margin away from the expected score.
+# Independent possessions make margins too wide; this couples the teams
+# while leaving the mean total nearly unchanged. 0.008 put a 3-game,
+# 2,000-sim 2026-27 diagnostic at margin SD 13.6, down from 17.6 with
+# reversion off.
+MARGIN_REVERSION = 0.008
 
 STATS = [
     "pts",
@@ -30,6 +37,23 @@ STATS = [
     "dreb",
     "reb",
 ]
+
+
+def _finite(name, value):
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite number") from exc
+    if not np.isfinite(number):
+        raise ValueError(f"{name} must be a finite number")
+    return number
+
+
+def _nonnegative(name, value):
+    number = _finite(name, value)
+    if number < 0:
+        raise ValueError(f"{name} must be a finite nonnegative number")
+    return number
 
 
 def _playing(rotation):
@@ -111,6 +135,7 @@ class SimulateGame:
         seed=None,
         blowout_rate=BLOWOUT_RATE,
         blowout_cut=STARTER_CUT,
+        margin_reversion=MARGIN_REVERSION,
         end_game=_FITTED,
     ):
         """
@@ -119,6 +144,8 @@ class SimulateGame:
         pace_sd: game-to-game standard deviation of possessions
         blowout_rate, blowout_cut: share of games decided by 21+ points and the
             starter minutes lost in them, from minutes.blowout. Rate 0 turns it off.
+        margin_reversion: logit pull per point of margin away from the
+            expected score path. 0 leaves possessions independent.
         end_game: EndGamePolicy for the last two minutes of regulation and of
             each overtime. Defaults to the shipped fit; None plays them like
             the rest of the game.
@@ -131,10 +158,13 @@ class SimulateGame:
         self.assists = assists
         self.rebounds = rebounds
         self.minutes_distribution = minutes_distribution
-        self.pace_sd = pace_sd
-        self.blowout_rate = blowout_rate
-        self.blowout_cut = blowout_cut
+        self.pace_sd = _nonnegative("pace_sd", pace_sd)
+        self.blowout_rate = _nonnegative("blowout_rate", blowout_rate)
+        self.blowout_cut = _nonnegative("blowout_cut", blowout_cut)
+        self.margin_reversion = _nonnegative("margin_reversion", margin_reversion)
         self.rng = np.random.default_rng(seed)
+        self._expected_margin = 0.0
+        self._pace_for_progress = 1.0
 
     def run(
         self,
@@ -163,6 +193,8 @@ class SimulateGame:
         models = (self.usage, self.scoring, self.assists, self.rebounds)
         home = _Team(_playing(home_minutes), *models, before)
         away = _Team(_playing(away_minutes), *models, before)
+        home.is_home = True
+        away.is_home = False
         home.defense_faced = self.scoring.defense(away.team_id, before)
         away.defense_faced = self.scoring.defense(home.team_id, before)
         constants = self.rebounds.league_constants(before)
@@ -180,6 +212,7 @@ class SimulateGame:
             # same-game prices need. Draw once per game, not once per play.
             home.draw_scoring(self.rng)
             away.draw_scoring(self.rng)
+            self._set_expected_margin(home, away)
             self._match(home, away, constants)
             ot = self._game(home, away, pace, constants)
             game = {"sim": sim, "ot": ot}
@@ -227,6 +260,45 @@ class SimulateGame:
             rate=self.blowout_rate,
         )
 
+    def _set_expected_margin(self, home, away):
+        """Expected home margin from the drawn play-point rates."""
+        self._expected_margin = 100.0 * (
+            self._team_play_points(home) - self._team_play_points(away)
+        )
+
+    def _team_play_points(self, team):
+        """Minutes-weighted expected points per play from the drawn rates."""
+        weights = np.maximum(np.asarray(team.minutes, dtype=float), 0.0)
+        if weights.sum() <= 0:
+            weights = np.ones(len(team.rates), dtype=float)
+        points = np.array([self._play_points(rates) for rates in team.rates])
+        return float(np.average(points, weights=weights))
+
+    def _play_points(self, rates):
+        trips = (
+            rates["ft_trip"] * (2.0 + rates.get("trip3_rate", 0.0)) * rates["ft_pct"]
+        )
+        shots = 0.0
+        for shot in self.scoring.shots:
+            make = rates[f"{shot}_pct"]
+            shots += rates[shot] * make * (
+                POINTS[shot] + rates.get("and1_rate", 0.0) * rates["ft_pct"]
+            )
+        return trips + shots
+
+    def _margin_pull(self, offense, defense):
+        """Logit shift that pulls the live margin toward the expected path."""
+        if self.margin_reversion <= 0:
+            return 0.0
+        home_pts = offense.pts if offense.is_home else defense.pts
+        away_pts = defense.pts if offense.is_home else offense.pts
+        played = offense.poss + defense.poss
+        progress = min(1.0, played / max(self._pace_for_progress, 1.0))
+        target = self._expected_margin * progress
+        gap = target - (home_pts - away_pts)
+        signed = gap if offense.is_home else -gap
+        return self.margin_reversion * signed
+
     def _match(self, home, away, constants):
         """Offensive rebound chances for each side's misses."""
         home.on_miss = self.rebounds.combine(
@@ -242,6 +314,7 @@ class SimulateGame:
         away.reset()
         first, second = (home, away) if self.rng.random() < 0.5 else (away, home)
         n_poss = max(1, int(round(self.rng.normal(pace, self.pace_sd))))
+        self._pace_for_progress = 2.0 * max(n_poss, 1)
         period_seconds = 48 * 60
         ot = 0
         while True:
@@ -300,8 +373,11 @@ class SimulateGame:
         while True:
             i = offense.pick(self.rng)
             r = offense.rates[i]
-            if shift is not None:
-                r = self.scoring.shifted_rates(r, *shift)
+            pull = self._margin_pull(offense, defense)
+            if shift is not None or pull:
+                shift2 = (shift[0] if shift is not None else 0.0) + pull
+                shift3 = (shift[1] if shift is not None else 0.0) + pull
+                r = self.scoring.shifted_rates(r, shift2, shift3)
             if play == "foul":
                 outcome, shot, stats = self.scoring.simulate_free_throws(r, self.rng)
             else:
