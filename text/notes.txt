@@ -25,9 +25,6 @@ Use chronological holdouts, log loss, Brier score, calibration, and realistic od
 Step 5 — Write up the result
 Document the hypothesis, methodology, baselines, uncertainty, failed experiments, and whether the evidence supports your original idea.
 
-How to fetch data (run from the repo root on macOS or Windows):
-python -m src.pipeline.clean --league nba --season 2026-27 --fetch
-
 # play by play data from raw to cleaned
 python -m src.pipeline.clean --league nba --season 2026-27 --fetch
 python -m src.pipeline.bronze.play_by_play --season 2026-27
