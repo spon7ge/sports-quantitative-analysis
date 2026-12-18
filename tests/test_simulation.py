@@ -4,6 +4,7 @@ from game_simulation_engine.assists.assists import Assists
 from game_simulation_engine.end_game.end_game import (
     END_EDGES,
     MAX_MARGIN,
+    SHOT_CLOCK,
     EndGamePolicy,
 )
 from game_simulation_engine.minutes.minutes_distribution import MinutesDistribution
@@ -84,6 +85,7 @@ def test_simulation_accepts_rotation_outputs_and_component_models():
     possessions = Possessions.__new__(Possessions)
     possessions.half_life = 10
     possessions.prior_games = 0
+    possessions.drift_games = 0
     possessions.logs = pd.DataFrame(
         {
             "TEAM_ABBREVIATION": ["HOM", "AWY"],
@@ -373,6 +375,17 @@ def test_end_game_policy_plays_the_last_two_minutes_on_a_clock():
     assert (regulation["home_poss"] + regulation["away_poss"]).eq(196).all()
 
 
+def test_with_the_shot_clock_off_the_offense_can_run_out_the_period():
+    simulator, pace = _simulator(end_game=_policy(seconds=10.0, p_last=1.0))
+    rotation, away = _six_man_rotations()
+
+    _, games = simulator.run(rotation, away, pace, n=30, before="2026-12-13")
+
+    regulation = games[games["ot"].eq(0)]
+    # Ten 10-second possessions reach 20 seconds left; the next one holds to 0.
+    assert (regulation["home_poss"] + regulation["away_poss"]).eq(203).all()
+
+
 def test_each_simulated_game_draws_scoring_rates(monkeypatch):
     simulator, pace = _simulator()
     draws = {"n": 0}
@@ -494,7 +507,7 @@ def _seven_man_rotations():
     return rotation, rotation.set_axis(pd.Index(range(11, 18), name="player_id"))
 
 
-def _policy(p_foul=0.0, p_three=0.4, seconds=15.0, foul_seconds=2.0):
+def _policy(p_foul=0.0, p_three=0.4, seconds=15.0, foul_seconds=2.0, p_last=0.0):
     edges = list(zip(END_EDGES[:-1], END_EDGES[1:]))
     table = pd.DataFrame(
         [
@@ -505,6 +518,7 @@ def _policy(p_foul=0.0, p_three=0.4, seconds=15.0, foul_seconds=2.0):
                 "p_foul": p_foul,
                 "p_three": p_three,
                 "seconds": seconds,
+                "p_last": p_last if high <= SHOT_CLOCK else 0.0,
                 "foul_seconds": foul_seconds,
                 "n": 100,
                 "n_shots": 100,

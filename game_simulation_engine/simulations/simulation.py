@@ -431,7 +431,10 @@ class SimulateGame:
                 clock -= self.end_game.foul_seconds
                 self._possession(offense, defense, play="foul")
             else:
-                clock -= open_seconds
+                if self.rng.random() < self.end_game.p_last(margin, clock):
+                    clock = 0.0
+                else:
+                    clock -= open_seconds
                 forced = self.rng.random() < self.end_game.force_three(p_three)
                 self._possession(
                     offense,

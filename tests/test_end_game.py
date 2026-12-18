@@ -67,9 +67,8 @@ def test_fit_measures_fouls_threes_and_clock_by_margin_and_time():
 
     policy = EndGamePolicy(fit_end_game_policy(poss, prior=0))
 
-    p_foul, seconds, p_three = policy.lookup(2, 10)
-    assert p_foul == pytest.approx(0.8)
-    assert seconds == pytest.approx(18.0)
+    assert policy.lookup(2, 10)[0] == pytest.approx(0.8)
+    assert policy.lookup(2, 100)[1] == pytest.approx(18.0)
     assert policy.lookup(-3, 10)[2] == pytest.approx(0.9)
     assert policy.foul_seconds == pytest.approx(2.0)
 
@@ -90,8 +89,47 @@ def test_a_trailing_team_hurries_late_but_a_leader_keeps_running_clock():
 
     assert policy.lookup(-2, 100)[1] == pytest.approx(12.0)
     assert policy.lookup(-2, 15)[1] == pytest.approx(5.0)
-    # A leader's short late possessions are cut short by the clock, not choice.
-    assert policy.lookup(2, 15)[1] == pytest.approx(18.0)
+    assert policy.lookup(2, 100)[1] == pytest.approx(18.0)
+    assert policy.lookup(2, 30)[1] == pytest.approx(18.0)
+
+
+def test_with_the_shot_clock_off_a_team_can_hold_for_the_last_shot():
+    poss = pd.DataFrame(
+        {
+            "margin": [0] * 20,
+            "start": [20.0] * 10 + [100.0] * 10,
+            "dur": [18.0] * 6 + [5.0] * 4 + [16.0] * 10,
+            "foul": [False] * 20,
+            "fga": [True] * 20,
+            "fg3a": [False] * 20,
+            "last": [True] * 6 + [False] * 14,
+        }
+    )
+
+    policy = EndGamePolicy(fit_end_game_policy(poss, prior=0))
+
+    # Six of ten tied possessions at 20 seconds held to the buzzer; the rest
+    # took 5 seconds and gave the ball back.
+    assert policy.p_last(0, 20) == pytest.approx(0.6)
+    assert policy.lookup(0, 20)[1] == pytest.approx(5.0)
+    assert policy.p_last(0, 100) == 0.0
+    assert policy.lookup(0, 100)[1] == pytest.approx(16.0)
+
+
+def test_possessions_mark_the_last_one_of_each_period():
+    events = _events(
+        [
+            (100, "h", "Made Shot", "Layup", 2, 2, 0, ""),
+            (90, "v", "Missed Shot", "Jump Shot", 3, 2, 0, ""),
+            (88, "h", "Rebound", "Unknown", 0, 2, 0, "def"),
+            (60, "h", "Made Shot", "Jump Shot", 3, 5, 0, ""),
+        ]
+    )
+
+    poss = end_game_possessions(events)
+
+    assert list(poss["offense"]) == ["v", "h"]
+    assert list(poss["last"]) == [False, True]
 
 
 def test_sparse_cells_shrink_toward_their_time_bin():
@@ -121,6 +159,7 @@ def test_lookup_clips_large_margins_and_reads_the_time_bin():
     assert policy.lookup(-30, 50) == policy.lookup(-MAX_MARGIN - 1, 50)
     assert policy.lookup(0, 3.5) == policy.lookup(0, 11.9)
     assert policy.lookup(0, 0.0) == policy.lookup(0, 2.9)
+    assert policy.p_last(0, 0.0) == policy.p_last(0, 2.9)
 
 
 def test_forced_three_tops_up_the_normal_three_share():

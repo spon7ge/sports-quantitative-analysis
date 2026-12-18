@@ -11,6 +11,9 @@ END_EDGES = (0, 3, 12, 24, 36, 48, 60, 90, 120)
 # Margins past this share one row each way: the game is no longer close.
 MAX_MARGIN = 10
 DELIBERATE_SECONDS = 36
+# Under this many seconds the shot clock is off: a team can hold to the end.
+SHOT_CLOCK = 24
+MIN_SECONDS = 1.0
 # Shot shifts come from shots taken within this margin, where every shot is
 # contested. Up 4 to 8, a defense playing for the foul concedes easy twos.
 CLOSE_MARGIN = 3
@@ -24,6 +27,7 @@ _TABLE_COLUMNS = [
     "p_foul",
     "p_three",
     "seconds",
+    "p_last",
     "foul_seconds",
     "n",
     "n_shots",
@@ -53,8 +57,9 @@ def end_game_possessions(events):
     possession of each period has no known owner and is dropped.
     Columns: game_id, period, offense ('h' or 'v'), start and stop in seconds
     left in the period, dur, margin (offense minus defense at the start),
-    pts scored, fga, fg3a and foul. foul marks a trip to the line off a defensive
-    non-shooting foul with no shot, the shape of a deliberate late foul.
+    pts scored, fga, fg3a, foul and last. foul marks a trip to the line off a
+    defensive non-shooting foul with no shot, the shape of a deliberate late
+    foul. last marks the final possession of the period.
     """
     missing = [column for column in _EVENT_COLUMNS if column not in events.columns]
     if missing:
@@ -128,9 +133,10 @@ def end_game_possessions(events):
     poss["pts"] = np.where(poss["offense"] == "h", scored_h, scored_v).astype(int)
     fouled_by_defense = np.where(poss["offense"] == "h", poss["foul_v"], poss["foul_h"])
     poss["foul"] = poss["trip"] & ~poss["fga"] & fouled_by_defense
+    poss["last"] = poss.groupby(["gameId", "period"]).cumcount(ascending=False) == 0
     columns = ["gameId", "period", "offense", "start", "stop", "dur", "margin"]
     return (
-        poss[[*columns, "pts", "fga", "fg3a", "foul"]]
+        poss[[*columns, "pts", "fga", "fg3a", "foul", "last"]]
         .rename(columns={"gameId": "game_id"})
         .reset_index(drop=True)
     )
@@ -194,8 +200,9 @@ def fit_end_game_policy(possessions, prior=POLICY_PRIOR, shot_shifts=None):
     takes. Each rate is shrunk toward its time bin's pooled rate with `prior`
     possessions. A trailing team's seconds are fit per cell. A leader or tied
     team's come from possessions starting with more than 24 left, one value
-    per margin: later ones are cut short by the clock, which the simulation
-    applies itself.
+    per margin. Once the shot clock is off, p_last is the chance an unfouled
+    possession holds to the end of the period (from a `last` column; none
+    if it is absent) and seconds is how long the others take.
     shot_shifts: fit_shot_shifts output, by time bin. None means no shift.
     """
     n_bins = len(END_EDGES) - 1
@@ -252,6 +259,16 @@ def fit_end_game_policy(possessions, prior=POLICY_PRIOR, shot_shifts=None):
     # runs down. A leader or a tied team holds the ball and the clock ends it.
     trailing = np.repeat(margins < 0, len(bins))
     seconds = np.where(trailing, hurried, held)
+    last = (
+        open_play["last"].astype(bool)
+        if "last" in open_play
+        else pd.Series(False, index=open_play.index)
+    )
+    p_last, _ = shrunk(open_play.assign(last=last.astype(float)), "last")
+    no_clock = np.repeat([edges[1:] <= SHOT_CLOCK], len(margins), axis=0).ravel()
+    p_last = np.where(no_clock, p_last, 0.0)
+    returned, _ = shrunk(open_play[~last], "dur")
+    seconds = np.where(no_clock & np.isfinite(returned), returned, seconds)
     # Deliberate fouls come in the last 36 seconds; earlier trips are bonus
     # fouls in a normal possession and take longer.
     fouls = late.loc[late["foul"] & (late["start"] <= DELIBERATE_SECONDS), "dur"]
@@ -264,7 +281,8 @@ def fit_end_game_policy(possessions, prior=POLICY_PRIOR, shot_shifts=None):
         high=edges[grid["bin"] + 1],
         p_foul=p_foul,
         p_three=p_three,
-        seconds=seconds,
+        seconds=np.maximum(seconds, MIN_SECONDS),
+        p_last=p_last,
         foul_seconds=fouls.mean() if len(fouls) else 0.0,
         n=n.astype(int),
         n_shots=n_shots.astype(int),
@@ -301,6 +319,7 @@ class EndGamePolicy:
         self._seconds = (
             indexed.loc[grid, "seconds"].to_numpy(dtype=float).reshape(shape)
         )
+        self._p_last = indexed.loc[grid, "p_last"].to_numpy(dtype=float).reshape(shape)
         by_bin = indexed.xs(0, level="margin").sort_index()
         self._shift2 = by_bin["shift2"].to_numpy(dtype=float)
         self._shift3 = by_bin["shift3"].to_numpy(dtype=float)
@@ -315,14 +334,21 @@ class EndGamePolicy:
         )
 
     def lookup(self, margin, seconds_left):
-        """(chance the offense is fouled, seconds of an open possession, three share)."""
-        row = int(np.clip(margin, -MAX_MARGIN - 1, MAX_MARGIN + 1)) + MAX_MARGIN + 1
-        col = self._bin(seconds_left)
+        """(chance of a deliberate foul, open possession seconds, three share)."""
+        row, col = self._cell(margin, seconds_left)
         return (
             float(self._p_foul[row, col]),
             float(self._seconds[row, col]),
             float(self._p_three[row, col]),
         )
+
+    def p_last(self, margin, seconds_left):
+        """Chance an unfouled possession holds the ball to the end of the period."""
+        return float(self._p_last[self._cell(margin, seconds_left)])
+
+    def _cell(self, margin, seconds_left):
+        row = int(np.clip(margin, -MAX_MARGIN - 1, MAX_MARGIN + 1)) + MAX_MARGIN + 1
+        return row, self._bin(seconds_left)
 
     def shot_shift(self, seconds_left):
         """(two-point, three-point) logit make shift for a shot this late."""
