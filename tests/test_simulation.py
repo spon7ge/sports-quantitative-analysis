@@ -212,7 +212,7 @@ def test_overtime_minutes_go_to_the_top_five_not_the_whole_rotation():
 
 
 def test_both_teams_share_one_blowout_draw_that_moves_starter_minutes():
-    simulator, pace = _simulator(blowout_rate=0.5, blowout_cut=4.0)
+    simulator, pace = _simulator(blowout_rate=0.5, blowout_cut=4.0, blowout_lead=20)
     rotation = pd.DataFrame(
         {
             "proj_min": [40.0] * 5 + [20.0, 20.0],
@@ -222,16 +222,37 @@ def test_both_teams_share_one_blowout_draw_that_moves_starter_minutes():
     )
     away = rotation.set_axis(pd.Index(range(11, 18), name="player_id"))
 
-    players, games = simulator.run(rotation, away, pace, n=200, before="2026-12-13")
+    players, games = simulator.run(rotation, away, pace, n=400, before="2026-12-13")
 
-    regulation = players.merge(games[["sim", "ot"]], on="sim").query("ot == 0")
+    regulation = players.merge(
+        games[["sim", "ot", "home_pts", "away_pts"]], on="sim"
+    ).query("ot == 0")
     first = regulation[regulation["player_id"].isin([1, 11])]
     by_sim = first.pivot(index="sim", columns="team", values="min")
-    assert set(by_sim["home"].round(6)) == {38.0, 42.0}
+    scores = games.set_index("sim").loc[by_sim.index]
+    margin = (scores["home_pts"] - scores["away_pts"]).abs()
+    assert set(by_sim["home"].round(6)).issubset({38.0, 42.0})
     np.testing.assert_allclose(by_sim["home"], by_sim["away"])
-    assert 0.3 < by_sim["home"].eq(38.0).mean() < 0.7
+    blowouts = by_sim["home"].eq(38.0)
+    assert blowouts.any() and (~blowouts).any()
+    # Blowout minutes follow the simulated score, not a pre-tip coin flip.
+    assert margin[blowouts].mean() > margin[~blowouts].mean() + 5
     bench = regulation[regulation["player_id"].eq(6)]
-    assert set(bench["min"].round(6)) == {15.0, 25.0}
+    bench_by_sim = bench.groupby("sim")["min"].first()
+    assert set(bench_by_sim.round(6)).issubset({15.0, 25.0})
+
+
+def test_blowout_minutes_stay_off_when_the_lead_threshold_cannot_be_reached():
+    simulator, pace = _simulator(
+        blowout_rate=0.5, blowout_cut=4.0, blowout_lead=200
+    )
+    rotation, away = _seven_man_rotations()
+
+    players, games = simulator.run(rotation, away, pace, n=80, before="2026-12-13")
+
+    regulation = players.merge(games[["sim", "ot"]], on="sim").query("ot == 0")
+    starters = regulation[regulation["player_id"].isin([1, 11])]
+    assert starters["min"].round(6).eq(42.0).all()
 
 
 def test_margin_reversion_tightens_margins_and_leaves_mean_total_alone():
@@ -427,6 +448,17 @@ def _six_man_rotations():
         index=pd.Index(range(1, 7), name="player_id"),
     )
     return rotation, rotation.set_axis(pd.Index(range(7, 13), name="player_id"))
+
+
+def _seven_man_rotations():
+    rotation = pd.DataFrame(
+        {
+            "proj_min": [40.0] * 5 + [20.0, 20.0],
+            "starter": [True] * 5 + [False] * 2,
+        },
+        index=pd.Index(range(1, 8), name="player_id"),
+    )
+    return rotation, rotation.set_axis(pd.Index(range(11, 18), name="player_id"))
 
 
 def _policy(p_foul=0.0, p_three=0.4, seconds=15.0, foul_seconds=2.0):

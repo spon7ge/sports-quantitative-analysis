@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 from game_simulation_engine.end_game.end_game import END_SECONDS, EndGamePolicy
 from game_simulation_engine.minutes.blowout import (
+    BLOWOUT_LEAD,
     BLOWOUT_RATE,
     STARTER_CUT,
     blowout_shift,
@@ -22,6 +23,8 @@ _FITTED = object()
 # 2,000-sim 2026-27 diagnostic at margin SD 13.6, down from 17.6 with
 # reversion off.
 MARGIN_REVERSION = 0.008
+# Late fourth: last 6 minutes of regulation, as a share of paced possessions.
+LATE_FOURTH = 0.875
 
 STATS = [
     "pts",
@@ -135,6 +138,7 @@ class SimulateGame:
         seed=None,
         blowout_rate=BLOWOUT_RATE,
         blowout_cut=STARTER_CUT,
+        blowout_lead=BLOWOUT_LEAD,
         margin_reversion=MARGIN_REVERSION,
         end_game=_FITTED,
     ):
@@ -142,8 +146,11 @@ class SimulateGame:
         usage, scoring, assists, rebounds: simulator component models
         minutes_distribution: out-of-sample minute residual sampler
         pace_sd: game-to-game standard deviation of possessions
-        blowout_rate, blowout_cut: share of games decided by 21+ points and the
-            starter minutes lost in them, from minutes.blowout. Rate 0 turns it off.
+        blowout_rate, blowout_cut: league blowout rate used to center the
+            minute shift, and the starter minutes lost in a blowout. Rate 0
+            turns the shift off. The blowout itself is read from the simulated
+            score, not drawn before tip.
+        blowout_lead: point lead late in the fourth that starts a blowout
         margin_reversion: logit pull per point of margin away from the
             expected score path. 0 leaves possessions independent.
         end_game: EndGamePolicy for the last two minutes of regulation and of
@@ -161,6 +168,7 @@ class SimulateGame:
         self.pace_sd = _nonnegative("pace_sd", pace_sd)
         self.blowout_rate = _nonnegative("blowout_rate", blowout_rate)
         self.blowout_cut = _nonnegative("blowout_cut", blowout_cut)
+        self.blowout_lead = _nonnegative("blowout_lead", blowout_lead)
         self.margin_reversion = _nonnegative("margin_reversion", margin_reversion)
         self.rng = np.random.default_rng(seed)
         self._expected_margin = 0.0
@@ -201,11 +209,9 @@ class SimulateGame:
 
         players, games = [], []
         for sim in range(n):
-            # A blowout is a property of the game, so both benches empty together.
-            blowout = self.blowout_rate > 0 and self.rng.random() < self.blowout_rate
             for side, team in (("home", home), ("away", away)):
                 team.set_minutes(
-                    self._draw_minutes(side, team, sample_minutes, blowout)
+                    self._draw_minutes(side, team, sample_minutes)
                 )
             # Independent Betas fatten each player's game. The shared shock is
             # what makes teammates hot or cold together, which over/under and
@@ -214,8 +220,8 @@ class SimulateGame:
             away.draw_scoring(self.rng)
             self._set_expected_margin(home, away)
             self._match(home, away, constants)
-            ot = self._game(home, away, pace, constants)
-            game = {"sim": sim, "ot": ot}
+            ot, blowout = self._game(home, away, pace, constants)
+            game = {"sim": sim, "ot": ot, "blowout": blowout}
             for side, team in (("home", home), ("away", away)):
                 game |= {
                     f"{side}_{key}": getattr(team, key)
@@ -243,19 +249,31 @@ class SimulateGame:
         players["reb"] = players["oreb"] + players["dreb"]
         return players, pd.DataFrame(games)
 
-    def _draw_minutes(self, side, team, sample_minutes, blowout):
-        """One simulation's minutes in team.ids order."""
+    def _draw_minutes(self, side, team, sample_minutes):
+        """One simulation's minutes in team.ids order.
+
+        Blowout minutes start on the close-game side of the centered shift.
+        The game itself flips them if a late lead reaches blowout_lead.
+        """
+        team.starters = (
+            team.rotation["starter"].to_numpy(dtype=bool)
+            if "starter" in team.rotation.columns
+            else np.zeros(len(team.ids), dtype=bool)
+        )
+        team.blowout_minutes = sample_minutes is None and self.blowout_rate > 0
         if sample_minutes is not None:
             drawn = sample_minutes(side, team.ids, team.projected, self.rng)
-            return np.asarray(drawn, dtype=float)
+            team.base_minutes = np.asarray(drawn, dtype=float)
+            return team.base_minutes
         drawn = self.minutes_distribution.sample(team.rotation, self.rng)
         drawn = drawn.reindex(team.ids).to_numpy(dtype=float)
-        if self.blowout_rate <= 0:
+        team.base_minutes = drawn
+        if not team.blowout_minutes:
             return drawn
         return blowout_shift(
             drawn,
-            team.rotation["starter"].to_numpy(dtype=bool),
-            blowout,
+            team.starters,
+            False,
             cut=self.blowout_cut,
             rate=self.blowout_rate,
         )
@@ -299,6 +317,29 @@ class SimulateGame:
         signed = gap if offense.is_home else -gap
         return self.margin_reversion * signed
 
+    def _enter_blowout(self, home, away):
+        """Both benches empty together once the simulated lead is a blowout."""
+        for team in (home, away):
+            if not team.blowout_minutes:
+                continue
+            team.set_minutes(
+                blowout_shift(
+                    team.base_minutes,
+                    team.starters,
+                    True,
+                    cut=self.blowout_cut,
+                    rate=self.blowout_rate,
+                )
+            )
+
+    def _maybe_blowout(self, home, away, blowout, late_enough):
+        if blowout or not late_enough or self.blowout_rate <= 0:
+            return blowout
+        if abs(home.pts - away.pts) < self.blowout_lead:
+            return False
+        self._enter_blowout(home, away)
+        return True
+
     def _match(self, home, away, constants):
         """Offensive rebound chances for each side's misses."""
         home.on_miss = self.rebounds.combine(
@@ -309,7 +350,7 @@ class SimulateGame:
         )
 
     def _game(self, home, away, pace, constants):
-        """Play one game, overtime included. Returns the number of overtimes."""
+        """Play one game, overtime included. Returns (overtimes, blowout)."""
         home.reset()
         away.reset()
         first, second = (home, away) if self.rng.random() < 0.5 else (away, home)
@@ -317,17 +358,26 @@ class SimulateGame:
         self._pace_for_progress = 2.0 * max(n_poss, 1)
         period_seconds = 48 * 60
         ot = 0
+        blowout = False
         while True:
             end = END_SECONDS if self.end_game is not None else 0
             # Possessions are paced per 48 minutes; the final two are on a clock.
             paced = int(round(n_poss * (period_seconds - end) / 2880))
-            for _ in range(paced if end else max(1, paced)):
+            n_loop = paced if end else max(1, paced)
+            late = int(round(LATE_FOURTH * n_loop)) if ot == 0 else n_loop + 1
+            for i in range(n_loop):
+                if ot == 0:
+                    blowout = self._maybe_blowout(
+                        home, away, blowout, late_enough=i >= late
+                    )
                 self._possession(first, second)
                 self._possession(second, first)
             if end:
-                self._end_phase(first, second, end)
+                blowout = self._end_phase(
+                    first, second, end, home, away, blowout, ot == 0
+                )
             if home.pts != away.pts:
-                return ot
+                return ot, blowout
             if ot == 0:
                 home.start_overtime()
                 away.start_overtime()
@@ -336,7 +386,7 @@ class SimulateGame:
             n_poss = pace
             period_seconds = OT_MINUTES * 60
 
-    def _end_phase(self, offense, defense, seconds):
+    def _end_phase(self, offense, defense, seconds, home, away, blowout, regulation):
         """The last `seconds` of a period, one EndGamePolicy lookup per possession.
 
         The trailing team fouls a leader before he can shoot, a leader runs
@@ -345,6 +395,10 @@ class SimulateGame:
         """
         clock = float(seconds)
         while clock > 0:
+            if regulation:
+                blowout = self._maybe_blowout(
+                    home, away, blowout, late_enough=True
+                )
             margin = offense.pts - defense.pts
             p_foul, open_seconds, p_three = self.end_game.lookup(margin, clock)
             if self.rng.random() < p_foul:
@@ -360,6 +414,7 @@ class SimulateGame:
                     shift=self.end_game.shot_shift(max(clock, 0.0)),
                 )
             offense, defense = defense, offense
+        return blowout
 
     def _possession(self, offense, defense, play=None, shift=None):
         """Plays until the offense scores, turns it over, or the defense rebounds.

@@ -6,6 +6,9 @@ from game_simulation_engine.minutes.overtime import period_minutes_from_stints
 from game_simulation_engine.minutes.rotations_helper import scale_to_total
 
 BLOWOUT_MARGIN = 21
+# In-game trigger: a lead this large late in the fourth is treated as a blowout
+# for minutes. The final-margin fit still uses BLOWOUT_MARGIN.
+BLOWOUT_LEAD = 20
 # Close to fit_blowout on 2025-26 built stints (s26): 21% of games, 3.35 minutes.
 # Pooled 2020-21 through 2025-26 gives 17.4% and 3.8 minutes; the cut has drifted
 # down and the rate up. The 2026-27 holdout so far (367 games): 18%, 4.2 minutes.
