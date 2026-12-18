@@ -12,6 +12,8 @@ class Possessions:
         prior_games=5,
         prior_minutes=100,
         seed=None,
+        team_games=None,
+        drift_games=0,
     ):
         """prior_games: league-pace pseudo-games blended into each team's pace.
 
@@ -23,11 +25,24 @@ class Possessions:
         2026-27 residual, 3.78 possessions on 353 games through 2026-12-14.
         Pace is possessions per 48 minutes, so a regulation game is one pace and
         overtime is added separately (see sample).
+        team_games: optional team-game possession counts (a DataFrame or parquet
+        path shaped like team_game.parquet: gameId, side "h"/"v", poss, periods,
+        home_team_id, away_team_id). When given, team pace is fit on these true
+        possessions scaled to 48 minutes instead of the gamelog PACE estimate.
+        SimulateGame plays true possessions (a make, turnover or defensive
+        rebound ends one), and gamelog PACE ran about 3.1 per 48 higher than
+        those counts in 2026-27, which inflated simulated totals.
+        drift_games: when positive, expected() adds the mean walk-forward error
+        (actual minus predicted) of the last drift_games games before the date,
+        so the forecast follows the in-season drift in league pace. 0 keeps the
+        old behaviour.
         """
         if not np.isfinite(prior_games) or prior_games < 0:
             raise ValueError("prior_games must be a finite nonnegative number")
         if not np.isfinite(prior_minutes) or prior_minutes < 0:
             raise ValueError("prior_minutes must be a finite nonnegative number")
+        if drift_games < 0:
+            raise ValueError("drift_games must be nonnegative")
         self.half_life = half_life
         self.prior_games = prior_games
         self.prior_minutes = prior_minutes
@@ -36,6 +51,13 @@ class Possessions:
         players = self._fetch_players(season, season_type)
         self.players = players
         self.logs = self._team_games(players)
+        # Roster deltas compare a player's gamelog pace with his team's gamelog
+        # pace, so they stay on the gamelog scale whatever team pace is fit on.
+        self.gamelog_logs = self.logs
+        if team_games is not None:
+            self.logs = self._true_possessions(team_games, players, self.logs)
+        self.drift_games = int(drift_games)
+        self._drift_errors = None
 
     @staticmethod
     def _fetch_players(season, season_type):
@@ -54,6 +76,7 @@ class Possessions:
                 "game_id": logs["game_id"],
                 "TEAM_ABBREVIATION": logs["team_abbreviation"],
                 "GAME_DATE": pd.to_datetime(logs["game_date"]),
+                "TEAM_ID": pd.to_numeric(logs["team_id"], errors="coerce"),
                 "MIN": pd.to_numeric(logs["min"], errors="raise").clip(lower=0),
                 "PACE": pd.to_numeric(logs["pace"], errors="raise"),
             }
@@ -75,6 +98,42 @@ class Possessions:
             raise ValueError("every team-game needs positive minutes to weight pace")
         games["PACE"] = games["PACE_MIN"] / games["MIN"]
         return games.drop(columns=["MIN", "PACE_MIN"]).sort_values("GAME_DATE")
+
+    @staticmethod
+    def _true_possessions(team_games, players, gamelog_games):
+        """Team-game rows with PACE = possessions per 48 minutes from team_games.
+
+        Overtime games are scaled by 48 / (48 + 5 per overtime). Team-games
+        missing from team_games are dropped.
+        """
+        if not isinstance(team_games, pd.DataFrame):
+            team_games = pd.read_parquet(team_games)
+        required = {"gameId", "side", "poss", "periods", "home_team_id", "away_team_id"}
+        missing = required - set(team_games.columns)
+        if missing:
+            raise ValueError(f"team_games missing columns: {sorted(missing)}")
+        tg = team_games.copy()
+        side = tg["side"].astype(str).str.lower().str[0]
+        if not side.isin(["h", "v", "a"]).all():
+            raise ValueError("team_games side must be 'h' (home) or 'v'/'a' (away)")
+        tg["TEAM_ID"] = np.where(side.eq("h"), tg["home_team_id"], tg["away_team_id"]).astype("int64")
+        periods = pd.to_numeric(tg["periods"], errors="raise")
+        minutes = 48 + 5 * (periods - 4).clip(lower=0)
+        tg["TRUE_PACE"] = pd.to_numeric(tg["poss"], errors="raise") * 48 / minutes
+        tg["game_id"] = tg["gameId"].astype(str)
+        teams = (
+            players.dropna(subset=["TEAM_ID"])
+            .assign(game_id=lambda f: f["game_id"].astype(str), TEAM_ID=lambda f: f["TEAM_ID"].astype("int64"))
+            .drop_duplicates(["game_id", "TEAM_ABBREVIATION"])[["game_id", "TEAM_ABBREVIATION", "TEAM_ID"]]
+        )
+        games = gamelog_games.assign(game_id=gamelog_games["game_id"].astype(str)).merge(
+            teams, on=["game_id", "TEAM_ABBREVIATION"], how="left"
+        )
+        games = games.merge(tg[["game_id", "TEAM_ID", "TRUE_PACE"]], on=["game_id", "TEAM_ID"], how="inner")
+        if games.empty:
+            raise ValueError("no team_games rows match the gamelogs; check gameId and team ids")
+        games["PACE"] = games["TRUE_PACE"]
+        return games.drop(columns=["TEAM_ID", "TRUE_PACE"]).sort_values("GAME_DATE")
 
     def _games(self, before):
         """Games played before a given date, so past games can be simulated without leakage."""
@@ -113,7 +172,7 @@ class Possessions:
         ]
         if players.empty:
             return pd.Series(dtype=float)
-        team_pace = self.logs[["game_id", "TEAM_ABBREVIATION", "PACE"]].rename(
+        team_pace = self.gamelog_logs[["game_id", "TEAM_ABBREVIATION", "PACE"]].rename(
             columns={"PACE": "TEAM_PACE"}
         )
         played = players.merge(team_pace, on=["game_id", "TEAM_ABBREVIATION"], how="inner")
@@ -170,7 +229,44 @@ class Possessions:
             pace_a += self.roster_adjustment(minutes_a, before)
         if minutes_b is not None:
             pace_b += self.roster_adjustment(minutes_b, before)
-        return pace_a * pace_b / self.league_pace(before)
+        return pace_a * pace_b / self.league_pace(before) + self.drift(before)
+
+    def _base_expected(self, team_a, team_b, before):
+        """Team-history forecast with no roster term and no drift correction."""
+        return self.team_pace(team_a, before) * self.team_pace(team_b, before) / self.league_pace(before)
+
+    def drift(self, before=None):
+        """Mean actual-minus-predicted pace over the last drift_games games before the date.
+
+        Each of those games is scored with only games before its own date, so
+        the correction uses no game on or after `before`. 0 when drift_games is 0
+        or no earlier game can be scored.
+        """
+        if self.drift_games == 0:
+            return 0.0
+        if self._drift_errors is None:
+            self._drift_errors = self._walk_forward_errors()
+        errors = self._drift_errors
+        if before is not None:
+            errors = errors[errors["GAME_DATE"] < pd.Timestamp(before)]
+        if errors.empty:
+            return 0.0
+        return float(errors["error"].tail(self.drift_games).mean())
+
+    def _walk_forward_errors(self):
+        """Actual minus team-history forecast for every scorable game, in date order."""
+        rows = []
+        for game_id, game in self.logs.groupby("game_id", sort=False):
+            if len(game) != 2 or game["GAME_DATE"].nunique() != 1:
+                continue
+            date = game["GAME_DATE"].iloc[0]
+            teams = game["TEAM_ABBREVIATION"].tolist()
+            if not set(teams).issubset(set(self._games(date)["TEAM_ABBREVIATION"])):
+                continue
+            predicted = self._base_expected(teams[0], teams[1], date)
+            if np.isfinite(predicted):
+                rows.append({"GAME_DATE": date, "error": float(game["PACE"].mean()) - float(predicted)})
+        return pd.DataFrame(rows, columns=["GAME_DATE", "error"]).sort_values("GAME_DATE", kind="stable")
 
     def sample(self, team_a, team_b, before=None):
         """Random possession count for one simulated 48-minute game, shared by both teams."""

@@ -93,10 +93,16 @@ def test_notebook_optimizes_current_quotes_using_aligned_net_payouts(pricing):
     result = state["portfolio_result"]
 
     assert candidates["selection"].is_unique
-    assert set(candidates["book"]) <= {"fanduel", "draftkings", "pinnacle"}
+    assert set(candidates["book"]) <= {
+        "fanduel",
+        "draftkings",
+        "pinnacle",
+        "novig",
+        "prophetx",
+    }
     line_20 = candidates.index[candidates["selection"].map(lambda s: s.line == 20)][0]
-    assert candidates.at[line_20, "book"] == "fanduel"
-    np.testing.assert_array_equal(returns[line_20], [2, 0, 0, -1, 2, 2])
+    assert candidates.at[line_20, "book"] == "novig"
+    np.testing.assert_array_equal(returns[line_20], [4, 0, 0, -1, 4, 4])
     assert result.expected_return == pytest.approx(returns.mean() @ result.weights)
     assert result.variance == pytest.approx(
         result.weights @ returns.cov() @ result.weights
@@ -116,6 +122,23 @@ def test_notebook_optimizes_current_quotes_using_aligned_net_payouts(pricing):
         table.columns
     )
     assert "Example Player" in set(table["Player"])
+
+
+def test_notebook_portfolio_skips_alternate_lines(pricing):
+    board = _quotes()
+    board["is_main"] = True
+    alternate = board.iloc[[0]].copy()
+    alternate["book"] = "novig"
+    alternate["line"] = 19.5
+    alternate["market_american"] = 1500
+    alternate["is_main"] = False
+    state = _run_portfolio_cell(
+        pricing, pd.concat([board, alternate], ignore_index=True)
+    )
+
+    lines = set(state["portfolio_candidates"]["selection"].map(lambda s: s.line))
+    assert 19.5 not in lines
+    assert 20 in lines
 
 
 def test_no_eligible_quotes_clears_previous_notebook_positions(pricing):

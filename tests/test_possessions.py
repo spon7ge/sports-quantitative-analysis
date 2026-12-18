@@ -1,9 +1,10 @@
 import inspect
+import json
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
-
 from game_simulation_engine.possessions.possessions import Possessions
 
 
@@ -15,6 +16,8 @@ def _possessions(rows, half_life=10, prior_games=0):
     possessions.rng = np.random.default_rng(0)
     possessions.logs = pd.DataFrame(rows)
     possessions.logs["GAME_DATE"] = pd.to_datetime(possessions.logs["GAME_DATE"])
+    possessions.gamelog_logs = possessions.logs
+    possessions.drift_games = 0
     return possessions
 
 
@@ -100,6 +103,7 @@ def test_team_pace_weights_players_by_minutes(monkeypatch):
             "team_abbreviation": ["A"] * 3,
             "game_date": ["2026-01-01"] * 3,
             "player_id": [1, 2, 3],
+            "team_id": [1, 1, 1],
             "min": [36.0, 12.0, 0.1],
             "pace": [100.0, 104.0, 1500.0],
         }
@@ -221,6 +225,7 @@ def test_roster_backtest_scores_each_game_with_its_actual_minutes():
         ],
         ignore_index=True,
     )
+    possessions.gamelog_logs = possessions.logs
 
     result = possessions.backtest(roster=True)
 
@@ -255,3 +260,16 @@ def test_backtest_rejects_too_few_scored_games():
 
     with pytest.raises(ValueError, match="two scored games"):
         possessions.backtest()
+
+
+def test_notebooks_fit_pace_on_true_possessions():
+    """Gamelog PACE is about 3 per 48 above the possessions SimulateGame plays."""
+    root = Path(__file__).resolve().parents[1] / "game_simulation_engine"
+    for name in ("main.ipynb", "slate.ipynb"):
+        cells = json.loads((root / name).read_text())["cells"]
+        source = "\n".join(
+            "".join(cell.get("source", []))
+            for cell in cells
+            if cell["cell_type"] == "code"
+        )
+        assert "team_games=built_season_file(" in source, name
