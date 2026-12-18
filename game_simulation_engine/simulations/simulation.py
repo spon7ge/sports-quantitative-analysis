@@ -117,7 +117,7 @@ class _Team:
 
     def reset(self):
         self.box: list[Counter[str]] = [Counter() for _ in self.ids]
-        self.pts = self.poss = self.oreb = self.dreb = 0
+        self.pts = self.poss = self.reg_poss = self.oreb = self.dreb = 0
 
     def pick(self, rng):
         """Index of the player who uses the next play."""
@@ -225,7 +225,7 @@ class SimulateGame:
             for side, team in (("home", home), ("away", away)):
                 game |= {
                     f"{side}_{key}": getattr(team, key)
-                    for key in ("pts", "poss", "oreb", "dreb")
+                    for key in ("pts", "poss", "reg_poss", "oreb", "dreb")
                 }
                 players += [
                     {
@@ -377,13 +377,18 @@ class SimulateGame:
                     first, second, end, home, away, blowout, ot == 0
                 )
             if home.pts != away.pts:
+                if ot == 0:
+                    home.reg_poss = home.poss
+                    away.reg_poss = away.poss
                 return ot, blowout
             if ot == 0:
+                home.reg_poss = home.poss
+                away.reg_poss = away.poss
                 home.start_overtime()
                 away.start_overtime()
                 self._match(home, away, constants)
             ot += 1
-            n_poss = pace
+            n_poss = max(1, int(round(self.rng.normal(pace, self.pace_sd))))
             period_seconds = OT_MINUTES * 60
 
     def _end_phase(self, offense, defense, seconds, home, away, blowout, regulation):

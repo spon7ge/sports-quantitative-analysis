@@ -271,6 +271,23 @@ def test_margin_reversion_tightens_margins_and_leaves_mean_total_alone():
     assert abs(tight_total.mean() - wide_total.mean()) < 3.0
 
 
+def test_overtime_possessions_pick_up_pace_noise():
+    quiet, pace = _simulator(end_game=None, pace_sd=0.0, seed=9)
+    noisy, _ = _simulator(end_game=None, pace_sd=6.0, seed=9)
+    rotation, away = _six_man_rotations()
+
+    _, still = quiet.run(rotation, away, pace, n=800, before="2026-12-13")
+    _, varied = noisy.run(rotation, away, pace, n=800, before="2026-12-13")
+
+    still_ot = still[still["ot"].eq(1)]
+    varied_ot = varied[varied["ot"].eq(1)]
+    assert not still_ot.empty and not varied_ot.empty
+    still_extra = still_ot["home_poss"] - still_ot["home_reg_poss"]
+    varied_extra = varied_ot["home_poss"] - varied_ot["home_reg_poss"]
+    assert still_extra.nunique() == 1
+    assert varied_extra.nunique() > 1
+
+
 def test_each_offense_shoots_against_the_other_teams_defense(monkeypatch):
     simulator, pace = _simulator()
     asked = []
