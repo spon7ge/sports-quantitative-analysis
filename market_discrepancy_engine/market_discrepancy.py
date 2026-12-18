@@ -126,6 +126,7 @@ class MarketDiscrpancyEngine:
                     "probability_edge": edge,
                     "expected_value": ev,
                     "direction": "underpriced" if ev > 0 else "overpriced",
+                    "is_main": quote.is_main,
                     **model,
                 }
             )
@@ -156,6 +157,7 @@ class MarketDiscrpancyEngine:
                 "probability_edge",
                 "expected_value",
                 "direction",
+                "is_main",
                 "n_simulations",
                 "p_win",
                 "p_loss",

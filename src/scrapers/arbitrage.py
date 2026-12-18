@@ -372,6 +372,7 @@ class Quote:
     side_label: str
     american: int
     event_label: str
+    is_main: bool = True
 
 
 @dataclass(frozen=True)
@@ -450,6 +451,7 @@ def _quote(
     side_label: str,
     american: int,
     event_label: str,
+    is_main: bool = True,
 ) -> Quote | None:
     try:
         decimal = american_to_decimal(american)
@@ -472,6 +474,7 @@ def _quote(
         side_label=side_label,
         american=american,
         event_label=event_label,
+        is_main=is_main,
     )
 
 
@@ -535,6 +538,7 @@ def _flatten_team_markets(markets: dict) -> dict:
                 if isinstance(line, dict):
                     row = _pinnacle_line_row(str(key), line)
                     if row is not None:
+                        row["is_alternate"] = bool(block.get("is_alternate"))
                         converted.append(row)
         flat[key] = converted
     return flat
@@ -582,6 +586,7 @@ def _props_from_games(
             line = parse_line(prop.get("line"))
             if not key or stat is None or line is None:
                 continue
+            is_main = True if "is_main" not in prop else bool(prop.get("is_main"))
             for side, american in _prop_side_prices(prop):
                 _append(
                     quotes,
@@ -600,6 +605,7 @@ def _props_from_games(
                         side_label=side,
                         american=american,
                         event_label=event_label,
+                        is_main=is_main,
                     ),
                 )
         markets = game.get("team_markets")
@@ -651,6 +657,7 @@ def _game_lines_from_markets(
             american = parse_american(row.get("american"))
             if american is None:
                 continue
+            is_main = not bool(row.get("is_alternate"))
             if kind == "total":
                 side = _over_under(name)
                 line = parse_line(row.get("line"))
@@ -675,6 +682,7 @@ def _game_lines_from_markets(
                         side_label=side,
                         american=american,
                         event_label=event_label,
+                        is_main=is_main,
                     ),
                 )
                 continue
@@ -702,6 +710,7 @@ def _game_lines_from_markets(
                         side_label=team_display(team_id, league),
                         american=american,
                         event_label=event_label,
+                        is_main=is_main,
                     ),
                 )
                 continue
@@ -727,14 +736,57 @@ def _game_lines_from_markets(
                     side_label=f"{team_display(team_id, league)} {format_signed(line)}",
                     american=american,
                     event_label=event_label,
+                    is_main=is_main,
                 ),
             )
     return quotes
 
 
+def _evenness(sides: dict[str, int]) -> float:
+    """Distance from a two-way even line. A missing side cannot be the standard line."""
+    score = 0.0
+    for name in ("over", "under"):
+        price = sides.get(name)
+        if price is None:
+            score += 1.0
+        else:
+            score += abs(american_to_implied_probability(price) - 0.5)
+    return score
+
+
+def _standard_pick_lines(picks: list) -> set[tuple]:
+    """The line closest to even money for each player and stat.
+
+    FanDuel posts one line, so it stays. DraftKings posts the long-shot rungs
+    in the same list and does not mark them, so the even line is the standard bet.
+    """
+    grouped: dict[tuple, dict[float, dict[str, int]]] = {}
+    for pick in picks:
+        if not isinstance(pick, dict):
+            continue
+        stat = canonical_stat(str(pick.get("stat_name") or ""))
+        choice = str(pick.get("choice") or "").strip().lower()
+        if choice not in {"over", "under"} or stat is None:
+            continue
+        if stat in {"moneyline", "spread", "total", "run_line", "run line"}:
+            continue
+        key = player_key(str(pick.get("full_name") or ""))
+        line = parse_line(pick.get("stat_value"))
+        american = parse_american(pick.get("american_price"))
+        if not key or line is None or american is None:
+            continue
+        grouped.setdefault((key, stat), {}).setdefault(line, {})[choice] = american
+    return {
+        (*identity, min(lines, key=lambda line: (_evenness(lines[line]), line)))
+        for identity, lines in grouped.items()
+    }
+
+
 def _picks_from_payload(payload: dict, *, book: str, league: str) -> list[Quote]:
     quotes: list[Quote] = []
-    for pick in payload.get("picks") or []:
+    picks = payload.get("picks") or []
+    standard = _standard_pick_lines(picks)
+    for pick in picks:
         if not isinstance(pick, dict):
             continue
         stat = canonical_stat(str(pick.get("stat_name") or ""))
@@ -767,6 +819,7 @@ def _picks_from_payload(payload: dict, *, book: str, league: str) -> list[Quote]
                 side_label=choice,
                 american=american,
                 event_label=event_label,
+                is_main=(key, stat, line) in standard,
             ),
         )
     for row in payload.get("game_lines") or []:
@@ -1081,8 +1134,7 @@ def _side_arbs(quotes: list[Quote]) -> list[Arb]:
         left_key, right_key = list(by_side)
         (left_team, left_sign), (right_team, right_sign) = left_key, right_key
         opposite = left_team != right_team and (
-            (left_sign == 0 and right_sign == 0)
-            or left_sign == -right_sign
+            (left_sign == 0 and right_sign == 0) or left_sign == -right_sign
         )
         if not opposite:
             continue

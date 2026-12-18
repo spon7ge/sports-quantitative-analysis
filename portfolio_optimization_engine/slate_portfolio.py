@@ -15,6 +15,9 @@ from .portfolio_optimization import (
     PortfolioOptimizationResult,
 )
 
+# PrizePicks and Underdog are entry platforms, so they never join this portfolio.
+_DFS_PLATFORMS = {"prizepicks", "underdog", "underdogs"}
+
 _QUOTE_COLUMNS = [
     "game",
     "book",
@@ -23,6 +26,24 @@ _QUOTE_COLUMNS = [
     "market_decimal",
     "expected_value",
 ]
+
+
+def single_portfolio_books(books: Iterable[str]) -> tuple[str, ...]:
+    """Sportsbooks for the single portfolio. Edit the tuple to change them.
+
+    PrizePicks and Underdog stay on the DFS portfolio, so naming either here
+    is rejected.
+    """
+    chosen = tuple(books)
+    if not chosen:
+        raise ValueError("name at least one sportsbook")
+    dfs = [book for book in chosen if str(book).casefold() in _DFS_PLATFORMS]
+    if dfs:
+        raise ValueError(
+            f"{', '.join(dfs)} stay on the DFS portfolio; "
+            "pick other books for the single portfolio"
+        )
+    return chosen
 
 
 def tip_times(
@@ -50,11 +71,13 @@ def best_quotes(
     books: Iterable[str],
     max_candidates: int | None = None,
 ) -> pd.DataFrame:
-    """Positive-EV quotes from each game's report, best book per game and selection.
+    """Positive-EV standard lines from each game's report, best book per selection.
 
-    A selection such as the home moneyline is a different bet in each game, so
-    games never compete for it. Ties on EV go to the newest quote, then book.
-    The highest-EV ``max_candidates`` quotes across the slate are kept.
+    Alternate lines (``is_main`` false) stay out. A report with no ``is_main``
+    column is treated as all standard lines. A selection such as the home
+    moneyline is a different bet in each game, so games never compete for it.
+    Ties on EV go to the newest quote, then book. The highest-EV
+    ``max_candidates`` quotes across the slate are kept.
     """
     allowed = {book.casefold() for book in books}
     if not allowed:
@@ -66,9 +89,15 @@ def best_quotes(
     quotes = pd.concat([pd.DataFrame(columns=_QUOTE_COLUMNS), *frames])
     extra = [column for column in quotes.columns if column not in _QUOTE_COLUMNS]
     quotes = quotes[[*_QUOTE_COLUMNS, *extra]]
-    eligible = quotes["book"].astype(str).str.casefold().isin(allowed) & pd.to_numeric(
-        quotes["expected_value"]
-    ).gt(0)
+    if "is_main" in quotes.columns:
+        standard = quotes["is_main"].fillna(True).astype(bool)
+    else:
+        standard = True
+    eligible = (
+        quotes["book"].astype(str).str.casefold().isin(allowed)
+        & pd.to_numeric(quotes["expected_value"]).gt(0)
+        & standard
+    )
     picked = (
         quotes.loc[eligible]
         .sort_values(

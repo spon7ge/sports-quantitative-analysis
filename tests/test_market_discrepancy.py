@@ -57,6 +57,42 @@ def test_settlement_draws_are_aligned_with_pushes_and_voids(pricing):
     assert states[3] == 1
 
 
+def test_alternate_lines_keep_their_flag_on_the_mispricing_report(engine):
+    report = engine.analyze(
+        pd.DataFrame(
+            [
+                quote(
+                    "novig",
+                    "player_prop",
+                    "over",
+                    10.5,
+                    150,
+                    player_id=7,
+                    stat="points",
+                    is_main=True,
+                ),
+                quote(
+                    "novig",
+                    "player_prop",
+                    "over",
+                    40.5,
+                    1500,
+                    player_id=7,
+                    stat="points",
+                    is_main=False,
+                ),
+            ]
+        ),
+        as_of=AS_OF,
+    )
+
+    flagged = report.individual_mispricing.set_index(
+        report.individual_mispricing["selection"].map(lambda s: s.line)
+    )
+    assert bool(flagged.loc[10.5, "is_main"]) is True
+    assert bool(flagged.loc[40.5, "is_main"]) is False
+
+
 def test_individual_mispricing_uses_stake_refunds_and_real_payout(engine):
     report = engine.analyze(
         pd.DataFrame(

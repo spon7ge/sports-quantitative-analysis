@@ -8,6 +8,7 @@ from portfolio_optimization_engine import PortfolioOptimizationEngine
 from portfolio_optimization_engine.slate_portfolio import (
     best_quotes,
     net_returns,
+    single_portfolio_books,
     size_slate,
     tip_times,
 )
@@ -30,6 +31,23 @@ def _lineups(*games):
         "fetched_at": "2026-12-14T19:00:00-08:00",
         "games": [{"away": _side(a), "home": _side(h)} for a, h in games],
     }
+
+
+def test_single_portfolio_books_leaves_pickem_platforms_on_dfs():
+    assert single_portfolio_books(("novig", "fanduel", "prophetx")) == (
+        "novig",
+        "fanduel",
+        "prophetx",
+    )
+
+    for books in (("novig", "prizepicks"), ("underdog",), ("Underdogs",)):
+        with pytest.raises(ValueError, match="DFS"):
+            single_portfolio_books(books)
+
+
+def test_single_portfolio_books_requires_a_sportsbook():
+    with pytest.raises(ValueError, match="sportsbook"):
+        single_portfolio_books(())
 
 
 def test_matchups_come_from_the_newest_snapshot_of_the_slate_date(tmp_path):
@@ -190,6 +208,35 @@ def test_best_quotes_cap_candidates_by_expected_value():
     picked = best_quotes(reports, books=("fanduel",), max_candidates=2)
 
     assert list(picked["expected_value"]) == [0.30, 0.10]
+
+
+def test_best_quotes_leave_out_alternate_lines():
+    fetched = "2026-12-15T02:58:00Z"
+    alternate = Selection("player_prop", "over", 35.5, player_id=7, stat="points")
+    rows = pd.DataFrame(
+        [
+            ("novig", _PTS_OVER, fetched, 1.91, 0.04, True),
+            ("novig", alternate, fetched, 9.0, 2.50, False),
+            ("fanduel", _HOME_ML, fetched, 1.87, 0.03, True),
+        ],
+        columns=[*_report([]).individual_mispricing.columns, "is_main"],
+    )
+    report = _report([])
+    report = DiscrepancyReport(
+        as_of=report.as_of,
+        missing_books=(),
+        individual_mispricing=rows,
+        cross_market_inconsistencies=report.cross_market_inconsistencies,
+        correlated_opportunities=report.correlated_opportunities,
+        sportsbook_differences=report.sportsbook_differences,
+        price_movements=report.price_movements,
+        skipped_quotes=report.skipped_quotes,
+    )
+
+    picked = best_quotes({"BKN @ DET": report}, books=("novig", "fanduel"))
+
+    assert list(picked["selection"]) == [_PTS_OVER, _HOME_ML]
+    assert alternate not in set(picked["selection"])
 
 
 def test_best_quotes_with_nothing_positive_is_empty_with_columns():

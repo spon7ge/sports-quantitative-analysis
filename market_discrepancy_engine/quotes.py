@@ -24,6 +24,7 @@ class Quote:
     selection: Selection
     decimal: float
     fetched_at: datetime
+    is_main: bool = True
 
     @property
     def implied(self) -> float:
@@ -38,6 +39,15 @@ class SkippedQuote:
     fetched_at: datetime | None
     row: int | None
     reason: str
+
+
+def _is_main(row: dict) -> bool:
+    value = row.get("is_main", True)
+    if value is None or missing(value):
+        return True
+    if isinstance(value, str):
+        return value.strip().casefold() not in {"false", "0", "no"}
+    return bool(value)
 
 
 def timestamp(value: object, field: str) -> datetime:
@@ -131,6 +141,7 @@ def read_board(
         raise ValueError(f"{source} is missing columns: {', '.join(sorted(absent))}")
 
     versions: dict[tuple[str, Selection, datetime], set[float]] = defaultdict(set)
+    mains: dict[tuple[str, Selection, datetime], bool] = {}
     for row_index, row in enumerate(board.to_dict("records")):
         selected = None
         fetched = None
@@ -160,6 +171,10 @@ def read_board(
             )
             continue
         versions[book, selected, fetched].add(decimal)
+        # An alternate and a standard quote of the same bet keep the alternate mark.
+        flagged = _is_main(row)
+        key = (book, selected, fetched)
+        mains[key] = mains.get(key, True) and flagged
 
     latest: dict[tuple[str, Selection], datetime] = {}
     if source == "board":
@@ -182,7 +197,15 @@ def read_board(
                 )
             )
             continue
-        quotes.append(Quote(book, selected, next(iter(prices)), fetched))
+        quotes.append(
+            Quote(
+                book,
+                selected,
+                next(iter(prices)),
+                fetched,
+                mains[book, selected, fetched],
+            )
+        )
     return quotes
 
 

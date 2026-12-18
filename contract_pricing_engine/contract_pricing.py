@@ -227,20 +227,20 @@ class ContractPricingEngine:
         slate_date: str,
         as_of: str | None = None,
     ) -> pd.DataFrame:
-        """Price the latest local board per feed on the cutoff's archive date.
+        """Price the latest local board per feed at or before the cutoff.
 
         Supply a pre-tip cutoff. With ``as_of=None`` the cutoff is now and the
-        archive date is the slate date, so the newest saved snapshot per feed
-        is used even if it was scraped after tip. The cutoff used is stored in
-        ``attrs["as_of"]``. Props without event metadata (including pick'em)
-        are matched by roster name only. Pick'em prices are model estimates
-        for single selections, not quotes for multi-pick entries.
+        newest saved snapshot per feed is used, including one archived after
+        the slate date. An explicit cutoff stays on that timestamp's archive
+        date. The cutoff used is stored in ``attrs["as_of"]``. Props without
+        event metadata (including pick'em) are matched by roster name only.
+        Pick'em prices are model estimates for single selections, not quotes
+        for multi-pick entries.
         """
-        slate_day = date.fromisoformat(slate_date)
-        slate = slate_day.isoformat()
+        slate = date.fromisoformat(slate_date).isoformat()
         if as_of is None:
             cutoff = datetime.now(_ARCHIVE_TZ).replace(microsecond=0)
-            archive_day = slate_day
+            archive_day = None
         else:
             cutoff = datetime.fromisoformat(as_of)
             if cutoff.utcoffset() is None:
@@ -310,6 +310,7 @@ class ContractPricingEngine:
                 "stat",
                 "odds_type",
                 "market_american",
+                "is_main",
                 "payout_multiplier",
                 "market_implied_probability",
                 "status",
@@ -346,6 +347,7 @@ class ContractPricingEngine:
                 "player": quote.player_label or None,
                 "player_key": quote.player_key,
                 "market_american": quote.american,
+                "is_main": quote.is_main,
             }
 
 
@@ -375,12 +377,17 @@ def _pickem_offers(book: str, payload: dict):
                 "odds_type": odds_type,
                 "payout_multiplier": parse_line(row.get("payout_multiplier")),
                 "market_american": parse_american(row.get("american_price")),
+                "is_main": True,
             }
 
 
-def _latest_snapshot(root: Path, book: str, suffix: str, day: date, cutoff: datetime):
+def _latest_snapshot(
+    root: Path, book: str, suffix: str, day: date | None, cutoff: datetime
+):
     directory = root / ("underdogs" if book == "underdog" else book) / "nba"
-    pattern = f"{book}_nba_{day}_??????{suffix}"
+    # None searches every archive date so a post-midnight scrape still counts.
+    day_token = "????-??-??" if day is None else day.isoformat()
+    pattern = f"{book}_nba_{day_token}_??????{suffix}"
     for path in reversed(snapshot_paths(directory, pattern)):
         stamp = path.stem.split("_")[2:4]
         named_at = datetime.fromisoformat(f"{stamp[0]}T{stamp[1]}").replace(

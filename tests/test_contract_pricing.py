@@ -266,7 +266,7 @@ def test_price_scraped_odds_reads_all_books_and_honors_cutoff(engine, tmp_path):
     assert board.attrs["as_of"] == "2026-12-13T17:59:00-08:00"
 
 
-def test_price_scraped_odds_without_cutoff_uses_latest_slate_snapshot(engine, tmp_path):
+def test_price_scraped_odds_without_cutoff_uses_latest_snapshot(engine, tmp_path):
     game = {
         "name": "New Orleans Pelicans @ Sacramento Kings",
         "scheduled": "2026-12-14T02:00:00Z",
@@ -276,6 +276,7 @@ def test_price_scraped_odds_without_cutoff_uses_latest_slate_snapshot(engine, tm
         ("2026-12-13_120000", 18, "2026-12-13T20:00:00Z"),
         ("2026-12-13_174500", 20, "2026-12-14T01:45:00Z"),
         ("2026-12-14_090000", 30, "2026-12-14T17:00:00Z"),
+        ("2099-01-01_000000", 99, "2099-01-01T08:00:00Z"),
     ]:
         prop = {
             "player": "Test Player",
@@ -291,6 +292,6 @@ def test_price_scraped_odds_without_cutoff_uses_latest_slate_snapshot(engine, tm
     board = engine.price_scraped_odds(tmp_path, slate_date="2026-12-13")
 
     pinnacle = board.loc[board["book"].eq("pinnacle")]
-    assert set(pinnacle["line"]) == {20}
-    assert set(pinnacle["snapshot"]) == {"pinnacle_nba_2026-12-13_174500_props.parquet"}
+    assert set(pinnacle["line"]) == {30}
+    assert set(pinnacle["snapshot"]) == {"pinnacle_nba_2026-12-14_090000_props.parquet"}
     assert pd.Timestamp(board.attrs["as_of"]).tzinfo is not None
