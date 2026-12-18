@@ -257,8 +257,8 @@ def test_blowout_minutes_stay_off_when_the_lead_threshold_cannot_be_reached():
 
 def test_margin_reversion_tightens_margins_and_leaves_mean_total_alone():
     rotation, away = _six_man_rotations()
-    independent, pace = _simulator(margin_reversion=0.0, seed=3)
-    coupled, _ = _simulator(seed=3)
+    independent, pace = _simulator(margin_reversion=0.0, home_court=0.0, seed=3)
+    coupled, _ = _simulator(home_court=0.0, seed=3)
 
     _, wide = independent.run(rotation, away, pace, n=800, before="2026-12-13")
     _, tight = coupled.run(rotation, away, pace, n=800, before="2026-12-13")
@@ -269,6 +269,22 @@ def test_margin_reversion_tightens_margins_and_leaves_mean_total_alone():
     tight_total = tight["home_pts"] + tight["away_pts"]
     assert tight_margin.std() < wide_margin.std() - 0.5
     assert abs(tight_total.mean() - wide_total.mean()) < 3.0
+
+
+def test_home_court_raises_the_home_margin_by_about_the_configured_points():
+    rotation, away = _six_man_rotations()
+    neutral, pace = _simulator(home_court=0.0, margin_reversion=0.0, seed=5)
+    home_edge, _ = _simulator(home_court=1.4, margin_reversion=0.0, seed=5)
+
+    _, even = neutral.run(rotation, away, pace, n=800, before="2026-12-13")
+    _, tilted = home_edge.run(rotation, away, pace, n=800, before="2026-12-13")
+
+    even_margin = (even["home_pts"] - even["away_pts"]).mean()
+    tilted_margin = (tilted["home_pts"] - tilted["away_pts"]).mean()
+    even_total = (even["home_pts"] + even["away_pts"]).mean()
+    tilted_total = (tilted["home_pts"] + tilted["away_pts"]).mean()
+    assert 0.6 < tilted_margin - even_margin < 2.4
+    assert abs(tilted_total - even_total) < 2.0
 
 
 def test_overtime_possessions_pick_up_pace_noise():

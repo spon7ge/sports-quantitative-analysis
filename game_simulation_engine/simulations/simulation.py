@@ -23,6 +23,11 @@ _FITTED = object()
 # 2,000-sim 2026-27 diagnostic at margin SD 13.6, down from 17.6 with
 # reversion off.
 MARGIN_REVERSION = 0.008
+# Home margin edge in points. Split across the two offenses so the total stays put.
+HOME_COURT = 1.4
+# Logit make-rate shift that moves one point of a team's expected score.
+# With reversion on, 1.4 home-court points moved POR-IND mean margin by 1.43.
+HOME_COURT_LOGIT_PER_POINT = 0.028
 # Late fourth: last 6 minutes of regulation, as a share of paced possessions.
 LATE_FOURTH = 0.875
 
@@ -140,6 +145,7 @@ class SimulateGame:
         blowout_cut=STARTER_CUT,
         blowout_lead=BLOWOUT_LEAD,
         margin_reversion=MARGIN_REVERSION,
+        home_court=HOME_COURT,
         end_game=_FITTED,
     ):
         """
@@ -153,6 +159,8 @@ class SimulateGame:
         blowout_lead: point lead late in the fourth that starts a blowout
         margin_reversion: logit pull per point of margin away from the
             expected score path. 0 leaves possessions independent.
+        home_court: points added to the home team's expected margin through a
+            scoring-rate shift. 0 turns it off.
         end_game: EndGamePolicy for the last two minutes of regulation and of
             each overtime. Defaults to the shipped fit; None plays them like
             the rest of the game.
@@ -170,6 +178,7 @@ class SimulateGame:
         self.blowout_cut = _nonnegative("blowout_cut", blowout_cut)
         self.blowout_lead = _nonnegative("blowout_lead", blowout_lead)
         self.margin_reversion = _nonnegative("margin_reversion", margin_reversion)
+        self.home_court = _finite("home_court", home_court)
         self.rng = np.random.default_rng(seed)
         self._expected_margin = 0.0
         self._pace_for_progress = 1.0
@@ -218,7 +227,7 @@ class SimulateGame:
             # same-game prices need. Draw once per game, not once per play.
             home.draw_scoring(self.rng)
             away.draw_scoring(self.rng)
-            self._set_expected_margin(home, away)
+            self._apply_game_scoring(home, away)
             self._match(home, away, constants)
             ot, blowout = self._game(home, away, pace, constants)
             game = {"sim": sim, "ot": ot, "blowout": blowout}
@@ -278,8 +287,13 @@ class SimulateGame:
             rate=self.blowout_rate,
         )
 
-    def _set_expected_margin(self, home, away):
-        """Expected home margin from the drawn play-point rates."""
+    def _apply_game_scoring(self, home, away):
+        """Home-court make-rate split, then the expected margin used for reversion."""
+        half = 0.5 * self.home_court * HOME_COURT_LOGIT_PER_POINT
+        self._shift_team_rates(home, half)
+        self._shift_team_rates(away, -half)
+        # Home court is already in the shifted rates, so the play-point gap
+        # is the reversion target. Adding home_court again would double-count it.
         self._expected_margin = 100.0 * (
             self._team_play_points(home) - self._team_play_points(away)
         )
@@ -316,6 +330,13 @@ class SimulateGame:
         gap = target - (home_pts - away_pts)
         signed = gap if offense.is_home else -gap
         return self.margin_reversion * signed
+
+    def _shift_team_rates(self, team, shift):
+        if shift == 0 or team.rates is None:
+            return
+        team.rates = [
+            self.scoring.shifted_rates(rates, shift, shift) for rates in team.rates
+        ]
 
     def _enter_blowout(self, home, away):
         """Both benches empty together once the simulated lead is a blowout."""
