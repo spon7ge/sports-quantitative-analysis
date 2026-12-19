@@ -5,6 +5,7 @@ from game_simulation_engine.minutes.rotations_helper import (
     build_stints,
     load_built_stints,
     load_rotowire,
+    recent_minutes_cap,
     redistribute_vacated,
     scale_to_total,
     stints_from_built,
@@ -28,6 +29,44 @@ def test_scale_to_total_sums_to_240_without_passing_the_cap():
     assert scaled.sum() == pytest.approx(240)
     assert (scaled <= 42).all()
     assert scaled.loc[1] == pytest.approx(42)
+
+
+def test_scale_to_total_keeps_each_player_under_his_own_cap():
+    minutes = pd.Series({1: 40.0, 2: 30, 3: 30, 4: 30, 5: 25, 6: 20, 7: 15, 8: 10})
+    caps = pd.Series({1: 42.0, 2: 42, 3: 42, 4: 42, 5: 42, 6: 42, 7: 42, 8: 42})
+    caps[1] = 28.0
+
+    scaled = scale_to_total(minutes, cap=caps)
+
+    assert scaled.sum() == pytest.approx(240)
+    assert scaled[1] == pytest.approx(28)
+    assert (scaled <= caps + 1e-9).all()
+
+
+def test_scale_to_total_lifts_every_cap_evenly_when_they_cannot_reach_240():
+    minutes = pd.Series({1: 30.0, 2: 30, 3: 30, 4: 30, 5: 30, 6: 30, 7: 30})
+    caps = pd.Series(32.0, index=minutes.index)  # 7 x 32 = 224 < 240
+
+    scaled = scale_to_total(minutes, cap=caps, ceiling=42.0)
+
+    assert scaled.sum() == pytest.approx(240)
+    assert scaled.max() == pytest.approx(240 / 7)
+
+
+def test_recent_minutes_cap_is_the_95th_percentile_plus_a_shrinking_cushion():
+    rows = [
+        {"player_id": 1, "game_date": pd.Timestamp("2026-11-01") + pd.Timedelta(days=i), "min": m}
+        for i, m in enumerate([22, 24, 26, 28, 25] * 4)
+    ]
+    rows += [{"player_id": 2, "game_date": pd.Timestamp("2026-11-01"), "min": 30.0}]
+    rows += [{"player_id": 1, "game_date": pd.Timestamp("2026-10-01"), "min": 45.0}]  # older than 20
+    logs = pd.DataFrame(rows)
+
+    caps = recent_minutes_cap(logs, [1, 2, 3])
+
+    assert caps[1] == pytest.approx(28 + 24 / 20)
+    assert caps[2] == 48  # one game is too few to cap
+    assert caps[3] == 48  # no games at all
 
 
 def test_load_rotowire_uses_the_same_snapshot_names_as_the_lineup_loader(tmp_path):
@@ -280,6 +319,31 @@ def test_vacated_minutes_go_to_the_same_position():
     assert got[3] == pytest.approx(20)
     assert got[4] == pytest.approx(18)
     assert got[1] == pytest.approx(30)
+
+
+def test_vacated_minutes_stop_at_a_teammates_cap_and_go_to_the_rest():
+    minutes = pd.Series({1: 30.0, 2: 20.0, 3: 10.0, 4: 18.0})
+    group = pd.Series({1: "center", 2: "center", 3: "center", 4: "guard"})
+    out = pd.Series({1: True, 2: False, 3: False, 4: False})
+    cap = pd.Series({1: 48.0, 2: 26.0, 3: 48.0, 4: 48.0})
+
+    got = redistribute_vacated(minutes, group, out, cap=cap)
+
+    assert got[2] == pytest.approx(26)
+    assert got[3] == pytest.approx(34)
+    assert got[4] == pytest.approx(18)
+
+
+def test_vacated_minutes_the_group_cannot_take_are_left_for_the_240_scale():
+    minutes = pd.Series({1: 30.0, 2: 20.0, 3: 18.0})
+    group = pd.Series({1: "center", 2: "center", 3: "guard"})
+    out = pd.Series({1: True, 2: False, 3: False})
+    cap = pd.Series({1: 48.0, 2: 25.0, 3: 48.0})
+
+    got = redistribute_vacated(minutes, group, out, cap=cap)
+
+    assert got[2] == pytest.approx(25)
+    assert got[3] == pytest.approx(18)
 
 
 def test_vacated_minutes_stay_put_when_that_position_has_nobody_left():

@@ -112,6 +112,10 @@ class MinutesDistribution:
         team: starters all gain it and the bench loses it, so a blowout moves
         the whole starting five together. Independent residuals cannot do this.
         The default 0 keeps the old behaviour. Fit it with minutes_check.script_check.
+
+        An optional ``max_min`` column (Rotations.project adds it) is each
+        player's minute cap. A draw past it is cut back and the spare minutes
+        go to teammates, so a 25-minute bench player cannot draw 38.
         """
         required = {"proj_min", "starter"}
         missing = required - set(rotation.columns)
@@ -138,7 +142,8 @@ class MinutesDistribution:
             if starter.any() and bench.any():
                 z = rng.normal(0.0, script_sd)
                 shift = np.where(starter, z, 0.0) - np.where(bench, z * starter.sum() / bench.sum(), 0.0)
-        sampled = (projected + np.asarray(errors) + shift).clip(lower=0, upper=48)
+        caps = self._caps(rotation)
+        sampled = (projected + np.asarray(errors) + shift).clip(lower=0, upper=caps)
         sampled[~dressed] = 0.0
 
         if sampled.gt(0).sum() < 5:
@@ -149,7 +154,17 @@ class MinutesDistribution:
                 if sampled.gt(0).sum() == 5:
                     break
 
-        return scale_to_total(sampled, total=240.0, cap=48.0)
+        return scale_to_total(sampled, total=240.0, cap=caps, ceiling=48.0)
+
+    @staticmethod
+    def _caps(rotation):
+        """Per-player minute caps: max_min where given, otherwise 48."""
+        if "max_min" not in rotation.columns:
+            return pd.Series(48.0, index=rotation.index)
+        caps = pd.to_numeric(rotation["max_min"], errors="raise").fillna(48.0)
+        if (caps <= 0).any():
+            raise ValueError("max_min must be positive")
+        return caps.clip(upper=48.0)
 
     def summary(self, rotation, n=10_000, seed=None, over=(), script_sd=0.0):
         """Each player's regulation-minute distribution over `n` draws of sample.
