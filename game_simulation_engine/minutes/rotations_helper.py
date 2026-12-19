@@ -304,41 +304,106 @@ def position_group(positions):
     return positions.map(_POSITION_GROUP)
 
 
-def redistribute_vacated(minutes, group, out):
+def redistribute_vacated(minutes, group, out, cap=None):
     """Give an out player's minutes to available teammates in his position group.
 
-    The split follows those teammates' own minutes. A group with nobody left,
-    or a player with no position, is left unchanged for the 240 scale.
+    The split follows those teammates' own minutes. With ``cap`` (a per-player
+    Series), nobody is pushed past his cap: his share of the pot goes to the
+    rest of the group, and whatever the whole group cannot take is left for
+    the 240 scale. A group with nobody left, or a player with no position, is
+    left unchanged for the 240 scale.
     """
     adjusted = minutes.astype(float).copy()
     group = group.reindex(adjusted.index)
     is_out = out.reindex(adjusted.index).fillna(False).astype(bool)
+    limit = (
+        pd.Series(np.inf, index=adjusted.index)
+        if cap is None
+        else cap.reindex(adjusted.index).astype(float).fillna(np.inf)
+    )
     vacated = adjusted[is_out].groupby(group[is_out], dropna=True).sum()
     for name, pot in vacated.items():
-        if pot <= 0:
-            continue
         mask = ~is_out & group.eq(name)
-        weights = adjusted[mask]
-        if weights.sum() <= 0:
-            continue
-        adjusted.loc[mask] = weights + pot * weights / weights.sum()
+        # Water-fill: split by minutes among teammates with room, then repeat
+        # with whatever the capped players could not take.
+        while pot > 1e-9:
+            room = (limit - adjusted).clip(lower=0)
+            open_ = mask & (room > 1e-9) & (adjusted > 0)
+            weights = adjusted[open_]
+            if weights.sum() <= 0:
+                break
+            share = pot * weights / weights.sum()
+            given = np.minimum(share, room[open_])
+            adjusted.loc[open_] += given
+            pot -= given.sum()
     return adjusted
 
 
-def scale_to_total(minutes, total=240.0, cap=42.0):
+def recent_minutes_cap(
+    logs, player_ids, n_games=20, min_games=5, quantile=0.95, cushion=24.0, ceiling=48.0
+):
+    """Most regulation minutes each player should get, from his own recent games.
+
+    The cap is the ``quantile`` of his last ``n_games`` games with minutes
+    (any team, so traded players keep their history), plus a cushion of
+    ``cushion / games`` minutes that shrinks as the sample grows: about +1 on
+    20 games, +5 on 5. A player with fewer than ``min_games`` games gets
+    ``ceiling``, since a few games say little about how far he can stretch.
+    """
+    played = logs.loc[logs["min"] > 0, ["player_id", "game_date", "min"]]
+    played = played[played["player_id"].isin(list(player_ids))]
+    recent = (
+        played.sort_values("game_date", ascending=False)
+        .groupby("player_id", sort=False)
+        .head(n_games)
+    )
+    stats = recent.groupby("player_id")["min"].agg(
+        top=lambda m: float(np.quantile(m, quantile)), games="size"
+    )
+    cap = stats["top"] + cushion / stats["games"]
+    cap[stats["games"] < min_games] = ceiling
+    return cap.clip(upper=ceiling).reindex(list(player_ids)).fillna(ceiling)
+
+
+def scale_to_total(minutes, total=240.0, cap=42.0, ceiling=None):
     """Make minutes sum to `total`. Spare minutes go mostly to players with room to grow
-    (weight = minutes * headroom), so stars aren't pushed to the cap. Cuts are proportional."""
+    (weight = minutes * headroom), so stars aren't pushed to the cap. Cuts are proportional.
+
+    ``cap`` is one number for everyone or a per-player Series. When the players'
+    own caps cannot reach `total` together, every cap is raised by the same few
+    minutes until they can, but never past ``ceiling`` (default: the largest cap).
+    """
     minutes = minutes.clip(lower=0).astype(float)
-    if (minutes > 0).sum() * cap < total:
+    if np.isscalar(cap):
+        caps = pd.Series(float(cap), index=minutes.index)
+    else:
+        caps = pd.Series(cap, dtype=float).reindex(minutes.index)
+    ceiling = float(caps.max()) if ceiling is None else float(ceiling)
+    playing = minutes > 0
+    if playing.sum() * ceiling < total:
         raise ValueError("Not enough available players to fill 240 minutes")
+    if caps[playing].sum() < total:
+        caps = _lift_caps(caps, playing, total, ceiling)
     if minutes.sum() >= total:
         result = minutes * total / minutes.sum()
     else:
-        result = minutes.clip(upper=cap)
-    while abs(total - result.sum()) > 1e-9 or (result > cap + 1e-9).any():
-        result = result.clip(upper=cap)
-        weight = result * (cap - result)
+        result = minutes.clip(upper=caps)
+    while abs(total - result.sum()) > 1e-9 or (result > caps + 1e-9).any():
+        result = result.clip(upper=caps)
+        weight = result * (caps - result)
         if weight.sum() == 0:  # everyone with minutes is capped
             break
         result = result + (total - result.sum()) * weight / weight.sum()
     return result
+
+
+def _lift_caps(caps, playing, total, ceiling):
+    """Raise every cap by one amount so the playing players' caps reach `total`."""
+    low, high = 0.0, ceiling
+    for _ in range(60):
+        lift = (low + high) / 2
+        if (caps[playing] + lift).clip(upper=ceiling).sum() < total:
+            low = lift
+        else:
+            high = lift
+    return (caps + high).clip(upper=ceiling)

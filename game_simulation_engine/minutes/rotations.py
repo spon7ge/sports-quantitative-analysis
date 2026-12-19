@@ -9,10 +9,23 @@ from game_simulation_engine.minutes import rotations_helper as h
 
 class Rotations:
     def __init__(
-        self, team_abbr, predictions, logs, stints, as_of=None, n_games=15, season=None
+        self,
+        team_abbr,
+        predictions,
+        logs,
+        stints,
+        as_of=None,
+        n_games=15,
+        season=None,
+        cap_games=20,
+        cap_min_games=5,
+        cap_quantile=0.95,
+        cap_cushion=24.0,
     ):
         """predictions: {player_id: minutes}. logs: load_playerlogs().
-        stints: h.load_built_stints() or h.build_stints(). as_of: game date; only games before it are used."""
+        stints: h.load_built_stints() or h.build_stints(). as_of: game date; only games before it are used.
+        cap_*: each player's minute cap, the cap_quantile of his last cap_games games
+        plus cap_cushion / games (h.recent_minutes_cap). cap_quantile=None: no cap."""
         logs = logs.copy()
         # load_playerlogs leaves game_date as text.
         logs["game_date"] = pd.to_datetime(logs["game_date"])
@@ -24,6 +37,8 @@ class Rotations:
         self.team_abbr, self.team_id = team_abbr, int(team["team_id"].iloc[0])
         self.predictions, self.as_of = predictions, as_of
         self.n_games = n_games
+        self.cap_games, self.cap_min_games = cap_games, cap_min_games
+        self.cap_quantile, self.cap_cushion = cap_quantile, cap_cushion
         self.season = current_nba_season() if season is None else season
         self.logs, self.team_logs = logs, team
         dates = team.drop_duplicates("game_id").sort_values(
@@ -81,9 +96,14 @@ class Rotations:
         df["rot_rate"] = df["rot_rate"].fillna(0.0)
         model = pd.Series(self.predictions, dtype=float).reindex(df.index)
         df["model_min"] = model.fillna(df["recent_min"]).fillna(0.0)
-        # Out minutes move to the same position before anyone is dropped.
+        df["max_min"] = self._minute_caps(df.index)
+        # Out minutes move to the same position before anyone is dropped,
+        # but no further than each teammate's own recent ceiling.
         df["model_min"] = h.redistribute_vacated(
-            df["model_min"], self._position_groups(df.index), df["out"]
+            df["model_min"],
+            self._position_groups(df.index),
+            df["out"],
+            cap=df["max_min"],
         )
         df = df.loc[~df["out"]].copy()
 
@@ -92,12 +112,28 @@ class Rotations:
         df["nudge"] = pd.Series(nudges, dtype=float).reindex(df.index).fillna(0.0)
 
         rotation = self._pick_rotation(df, size)
+        caps = df.loc[rotation, "max_min"].clip(upper=42.0)
         base = (df.loc[rotation, "model_min"] + df.loc[rotation, "nudge"]).clip(lower=1)
         df["proj_min"] = 0.0
-        df.loc[rotation, "proj_min"] = h.scale_to_total(base)
+        df.loc[rotation, "proj_min"] = h.scale_to_total(
+            base.clip(upper=caps), cap=caps, ceiling=42.0
+        )
         df["lineup_status"] = "confirmed" if news.get("confirmed") else "projected"
         df["news_time"] = news.get("fetched_at")
         return df.sort_values(["proj_min", "model_min"], ascending=False)
+
+    def _minute_caps(self, player_ids):
+        """Each player's regulation-minute cap from his own recent games."""
+        if self.cap_quantile is None:
+            return pd.Series(48.0, index=player_ids)
+        return h.recent_minutes_cap(
+            self.logs,
+            player_ids,
+            n_games=self.cap_games,
+            min_games=self.cap_min_games,
+            quantile=self.cap_quantile,
+            cushion=self.cap_cushion,
+        ).set_axis(player_ids)
 
     def _position_groups(self, player_ids):
         """Latest listed position for each player, from games already played."""

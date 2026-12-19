@@ -314,6 +314,25 @@ def test_load_accepts_artifact_saved_under_the_old_simulator_package(tmp_path):
     assert loaded.n_player_games == 1
 
 
+def test_sample_keeps_each_player_under_max_min():
+    rows = _predictions([(True, 30.0, 40.0), (False, 30.0, 40.0)] * 5)
+    distribution = MinutesDistribution.from_predictions(rows, min_pool_size=1)
+    rotation = pd.DataFrame(
+        {
+            "proj_min": [30.0] * 8,
+            "starter": [True] * 5 + [False] * 3,
+            "max_min": [26.0] + [40.0] * 7,
+        },
+        index=range(1, 9),
+    )
+
+    for seed in range(20):
+        sampled = distribution.sample(rotation, np.random.default_rng(seed))
+        assert sampled.sum() == pytest.approx(240)
+        assert sampled.loc[1] <= 26 + 1e-9
+        assert (sampled <= rotation["max_min"] + 1e-9).all()
+
+
 def _predictions(values, dates=None):
     if dates is None:
         dates = pd.date_range("2026-01-01", periods=len(values))
