@@ -304,40 +304,166 @@ def position_group(positions):
     return positions.map(_POSITION_GROUP)
 
 
-def redistribute_vacated(minutes, group, out):
+def minutes_cap(
+    minutes,
+    window=20,
+    percentile=95,
+    cushion_at_min_games=5.0,
+    cushion_at_window=1.0,
+    min_games=5,
+):
+    """Recent-minutes ceiling: window percentile plus a sample-size cushion.
+
+    ``minutes`` is that player's games in date order. Only the last ``window``
+    values are used. Fewer than ``min_games`` games returns None (no cap).
+    The cushion is ``cushion_at_min_games`` at ``min_games`` and
+    ``cushion_at_window`` at ``window``, linear in between.
+    """
+    if window < 1 or min_games < 1:
+        raise ValueError("window and min_games must be positive")
+    if not 0 < percentile <= 100:
+        raise ValueError("percentile must be in (0, 100]")
+    values = pd.to_numeric(pd.Series(minutes), errors="coerce").dropna()
+    recent = values.iloc[-window:]
+    n = len(recent)
+    if n < min_games:
+        return None
+    peak = float(np.percentile(recent.to_numpy(dtype=float), percentile))
+    if window == min_games or n >= window:
+        cushion = float(cushion_at_window if n >= window else cushion_at_min_games)
+    else:
+        share = (n - min_games) / (window - min_games)
+        cushion = float(
+            cushion_at_min_games
+            + share * (cushion_at_window - cushion_at_min_games)
+        )
+    return peak + cushion
+
+
+def player_minutes_caps(
+    logs,
+    window=20,
+    percentile=95,
+    cushion_at_min_games=5.0,
+    cushion_at_window=1.0,
+    min_games=5,
+):
+    """Cap for each player_id from games he actually played (minutes > 0)."""
+    minutes = pd.to_numeric(logs["min"], errors="coerce").fillna(0)
+    played = logs.loc[minutes > 0].copy()
+    if played.empty:
+        return pd.Series(dtype=float)
+    played["game_date"] = pd.to_datetime(played["game_date"])
+    played = played.sort_values(["player_id", "game_date"])
+    caps = {}
+    settings = dict(
+        window=window,
+        percentile=percentile,
+        cushion_at_min_games=cushion_at_min_games,
+        cushion_at_window=cushion_at_window,
+        min_games=min_games,
+    )
+    for player_id, group in played.groupby("player_id", sort=False):
+        cap = minutes_cap(group["min"], **settings)
+        if cap is not None:
+            caps[player_id] = cap
+    return pd.Series(caps, dtype=float)
+
+
+def _caps_on(index, caps):
+    """Per-player ceilings aligned to `index`. Missing values stay uncapped (NaN)."""
+    if caps is None:
+        return pd.Series(np.nan, index=index, dtype=float)
+    return pd.to_numeric(pd.Series(caps), errors="coerce").reindex(index)
+
+
+def _headroom(minutes, ceiling):
+    room = ceiling - minutes
+    return room.where(ceiling.notna(), np.inf).clip(lower=0)
+
+
+def _give_minutes(adjusted, mask, pot, caps):
+    """Add up to `pot` minutes on `mask`, without crossing `caps`. Returns leftover."""
+    leftover = float(pot)
+    eligible = mask.fillna(False).astype(bool)
+    ceiling = _caps_on(adjusted.index, caps)
+    while leftover > 1e-9 and eligible.any():
+        room = _headroom(adjusted, ceiling)
+        open_spots = eligible & room.gt(1e-12)
+        if not open_spots.any():
+            break
+        weights = adjusted[open_spots].clip(lower=0)
+        if weights.sum() <= 0:
+            share = pd.Series(leftover / open_spots.sum(), index=adjusted.index)
+        else:
+            share = leftover * weights / weights.sum()
+            share = share.reindex(adjusted.index).fillna(0.0)
+        given = np.minimum(share, room.where(open_spots, 0.0))
+        given = given.where(open_spots, 0.0)
+        moved = float(given.sum())
+        if moved <= 1e-12:
+            break
+        adjusted.loc[open_spots] = adjusted.loc[open_spots] + given.loc[open_spots]
+        leftover -= moved
+        eligible = eligible & _headroom(adjusted, ceiling).gt(1e-12)
+    return leftover
+
+
+def redistribute_vacated(minutes, group, out, caps=None):
     """Give an out player's minutes to available teammates in his position group.
 
-    The split follows those teammates' own minutes. A group with nobody left,
-    or a player with no position, is left unchanged for the 240 scale.
+    The split follows those teammates' own minutes. With ``caps``, nobody is
+    pushed past his ceiling; leftover minutes go to the rest of the available
+    players, still respecting caps. A group with nobody left, or a player with
+    no position, is left unchanged for the 240 scale when there is no overflow
+    path.
     """
     adjusted = minutes.astype(float).copy()
     group = group.reindex(adjusted.index)
     is_out = out.reindex(adjusted.index).fillna(False).astype(bool)
     vacated = adjusted[is_out].groupby(group[is_out], dropna=True).sum()
+    overflow = 0.0
     for name, pot in vacated.items():
         if pot <= 0:
             continue
         mask = ~is_out & group.eq(name)
-        weights = adjusted[mask]
-        if weights.sum() <= 0:
+        if caps is None:
+            weights = adjusted[mask]
+            if weights.sum() <= 0:
+                continue
+            adjusted.loc[mask] = weights + pot * weights / weights.sum()
             continue
-        adjusted.loc[mask] = weights + pot * weights / weights.sum()
+        if not mask.any() or adjusted[mask].sum() <= 0:
+            overflow += float(pot)
+            continue
+        overflow += _give_minutes(adjusted, mask, pot, caps)
+    if caps is not None and overflow > 1e-9:
+        _give_minutes(adjusted, ~is_out, overflow, caps)
     return adjusted
 
 
-def scale_to_total(minutes, total=240.0, cap=42.0):
-    """Make minutes sum to `total`. Spare minutes go mostly to players with room to grow
-    (weight = minutes * headroom), so stars aren't pushed to the cap. Cuts are proportional."""
+def scale_to_total(minutes, total=240.0, cap=42.0, caps=None):
+    """Make minutes sum to `total`. Spare minutes go mostly to players with room
+    to grow (weight = minutes * headroom), so stars aren't pushed to the cap.
+    Cuts are proportional.
+
+    ``cap`` is the default ceiling. ``caps`` overrides it player by player; a
+    missing value keeps the default. A capped player is never scaled above his
+    ceiling; leftover minutes go to players who still have room.
+    """
     minutes = minutes.clip(lower=0).astype(float)
-    if (minutes > 0).sum() * cap < total:
+    ceiling = pd.Series(float(cap), index=minutes.index)
+    player_caps = _caps_on(minutes.index, caps)
+    ceiling = player_caps.fillna(ceiling)
+    if float(ceiling[minutes > 0].sum()) < total - 1e-9:
         raise ValueError("Not enough available players to fill 240 minutes")
     if minutes.sum() >= total:
         result = minutes * total / minutes.sum()
     else:
-        result = minutes.clip(upper=cap)
-    while abs(total - result.sum()) > 1e-9 or (result > cap + 1e-9).any():
-        result = result.clip(upper=cap)
-        weight = result * (cap - result)
+        result = minutes.clip(upper=ceiling)
+    while abs(total - result.sum()) > 1e-9 or (result > ceiling + 1e-9).any():
+        result = result.clip(upper=ceiling)
+        weight = result * (ceiling - result).clip(lower=0)
         if weight.sum() == 0:  # everyone with minutes is capped
             break
         result = result + (total - result.sum()) * weight / weight.sum()

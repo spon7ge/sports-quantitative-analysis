@@ -5,6 +5,8 @@ from game_simulation_engine.minutes.rotations_helper import (
     build_stints,
     load_built_stints,
     load_rotowire,
+    minutes_cap,
+    player_minutes_caps,
     redistribute_vacated,
     scale_to_total,
     stints_from_built,
@@ -28,6 +30,83 @@ def test_scale_to_total_sums_to_240_without_passing_the_cap():
     assert scaled.sum() == pytest.approx(240)
     assert (scaled <= 42).all()
     assert scaled.loc[1] == pytest.approx(42)
+
+
+def test_minutes_cap_is_the_recent_percentile_plus_a_shrinking_cushion():
+    twenty = pd.Series([20.0] * 20)
+    five = pd.Series([20.0] * 5)
+    twelve = pd.Series([20.0] * 12)
+
+    assert minutes_cap(twenty) == pytest.approx(21.0)
+    assert minutes_cap(five) == pytest.approx(25.0)
+    # 12 games sits 7/15 of the way from 5 games to 20, so the cushion is 47/15.
+    assert minutes_cap(twelve) == pytest.approx(20.0 + 47 / 15)
+
+
+def test_minutes_cap_is_absent_before_the_minimum_sample():
+    assert minutes_cap(pd.Series([24.0] * 4)) is None
+
+
+def test_minutes_cap_uses_only_the_last_window_of_games_played():
+    minutes = pd.Series([40.0] * 5 + [20.0] * 20)
+
+    assert minutes_cap(minutes) == pytest.approx(21.0)
+
+
+def test_minutes_cap_settings_are_configurable():
+    minutes = pd.Series([10.0, 12.0, 14.0, 16.0, 30.0, 18.0, 20.0, 22.0])
+
+    cap = minutes_cap(
+        minutes,
+        window=8,
+        percentile=50,
+        cushion_at_min_games=4.0,
+        cushion_at_window=2.0,
+        min_games=4,
+    )
+
+    # Median of the eight games is 17; 8 games is the full window, so +2.
+    assert cap == pytest.approx(19.0)
+
+
+def test_player_minutes_caps_ignore_scoreless_dnp_rows():
+    logs = pd.DataFrame(
+        {
+            "player_id": [1] * 6 + [2] * 5,
+            "game_date": pd.date_range("2026-01-01", periods=6).tolist()
+            + pd.date_range("2026-01-01", periods=5).tolist(),
+            "min": [0.0, 20.0, 20.0, 20.0, 20.0, 20.0, 18.0, 18.0, 18.0, 18.0, 18.0],
+        }
+    )
+
+    caps = player_minutes_caps(logs)
+
+    assert caps.loc[1] == pytest.approx(25.0)
+    assert caps.loc[2] == pytest.approx(23.0)
+
+
+def test_scale_to_total_never_lifts_a_capped_player_above_his_cap():
+    minutes = pd.Series({1: 36.0, 2: 36.0, 3: 36.0, 4: 36.0, 5: 36.0, 6: 20.0, 7: 20.0})
+    caps = pd.Series({1: 42.0, 2: 42.0, 3: 42.0, 4: 42.0, 5: 42.0, 6: 22.0, 7: 48.0})
+
+    scaled = scale_to_total(minutes, caps=caps)
+
+    assert scaled.sum() == pytest.approx(240)
+    assert scaled.loc[6] <= 22.0 + 1e-9
+    assert (scaled.loc[[1, 2, 3, 4, 5]] <= 42.0 + 1e-9).all()
+    # Player 6 is at his cap, so the leftover minutes go to player 7.
+    assert scaled.loc[7] > 20.0
+
+
+def test_scale_to_total_puts_remainder_on_uncapped_players():
+    minutes = pd.Series({1: 36.0, 2: 36.0, 3: 36.0, 4: 36.0, 5: 36.0, 6: 20.0, 7: 10.0})
+    caps = pd.Series({1: 36.0, 2: 36.0, 3: 36.0, 4: 36.0, 5: 36.0, 6: 20.0})
+
+    scaled = scale_to_total(minutes, caps=caps)
+
+    assert scaled.sum() == pytest.approx(240)
+    assert (scaled.loc[[1, 2, 3, 4, 5, 6]] <= caps + 1e-9).all()
+    assert scaled.loc[7] == pytest.approx(40.0)
 
 
 def test_load_rotowire_uses_the_same_snapshot_names_as_the_lineup_loader(tmp_path):
@@ -291,6 +370,26 @@ def test_vacated_minutes_stay_put_when_that_position_has_nobody_left():
 
     assert got[2] == pytest.approx(20)
     assert got[1] == pytest.approx(30)
+
+
+def test_vacated_minutes_stop_at_the_cap_and_overflow_to_the_rest_of_the_rotation():
+    minutes = pd.Series({1: 30.0, 2: 20.0, 3: 10.0, 4: 18.0, 5: 16.0})
+    group = pd.Series(
+        {1: "center", 2: "center", 3: "center", 4: "guard", 5: "guard"}
+    )
+    out = pd.Series({1: True, 2: False, 3: False, 4: False, 5: False})
+    caps = pd.Series({2: 28.0, 3: 22.0, 4: 40.0, 5: 40.0})
+
+    got = redistribute_vacated(minutes, group, out, caps=caps)
+
+    # Centers can take 8 and 12 of the 30 vacated minutes; 10 overflow.
+    assert got[2] == pytest.approx(28.0)
+    assert got[3] == pytest.approx(22.0)
+    assert got[4] + got[5] == pytest.approx(18.0 + 16.0 + 10.0)
+    assert got[4] <= 40.0 + 1e-9
+    assert got[5] <= 40.0 + 1e-9
+    assert got[4] > 18.0
+    assert got[5] > 16.0
 
 
 def test_project_gives_a_backup_the_minutes_of_the_teammate_who_is_out():

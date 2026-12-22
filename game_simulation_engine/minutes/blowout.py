@@ -6,8 +6,8 @@ from game_simulation_engine.minutes.overtime import period_minutes_from_stints
 from game_simulation_engine.minutes.rotations_helper import scale_to_total
 
 BLOWOUT_MARGIN = 21
-# In-game trigger: a lead this large late in the fourth is treated as a blowout
-# for minutes. The final-margin fit still uses BLOWOUT_MARGIN.
+# In-game trigger: a lead this large in the last six minutes of regulation is
+# treated as a blowout for minutes. The final-margin fit still uses BLOWOUT_MARGIN.
 BLOWOUT_LEAD = 20
 # Close to fit_blowout on 2025-26 built stints (s26): 21% of games, 3.35 minutes.
 # Pooled 2020-21 through 2025-26 gives 17.4% and 3.8 minutes; the cut has drifted
@@ -16,15 +16,18 @@ BLOWOUT_RATE = 0.20
 STARTER_CUT = 3.0
 
 
-def blowout_shift(minutes, starter, blowout, cut=STARTER_CUT, rate=BLOWOUT_RATE):
+def blowout_shift(
+    minutes, starter, blowout, cut=STARTER_CUT, rate=BLOWOUT_RATE, caps=None
+):
     """One team's regulation minutes after this game's blowout draw.
 
     Starters play `cut` fewer minutes in a blowout than in a close game, and
     the bench absorbs the difference evenly. The residual pools already hold
-    blowouts at their league rate, so the shift is centered: starters lose
+    blowouts, so the shift is centered on `rate`: starters lose
     cut * (1 - rate) in a blowout and gain cut * rate otherwise, which leaves
-    their average minutes where the projection put them. Players without
-    minutes stay out.
+    their average minutes where the projection put them. The simulator
+    passes this matchup's calibrated trigger rate, not the league prior.
+    Players without minutes stay out.
     """
     minutes = np.asarray(minutes, dtype=float)
     playing = minutes > 0
@@ -38,9 +41,20 @@ def blowout_shift(minutes, starter, blowout, cut=STARTER_CUT, rate=BLOWOUT_RATE)
     shifted[starters] += delta
     shifted[bench] -= delta * starters.sum() / bench.sum()
     shifted = shifted.clip(0, 48)
-    if np.isclose(shifted.sum(), minutes.sum()):
+    ceiling = None
+    if caps is not None:
+        ceiling = pd.to_numeric(pd.Series(caps), errors="coerce")
+        capped = ceiling.fillna(48.0).to_numpy(dtype=float)
+        shifted = np.minimum(shifted, capped)
+    if np.isclose(shifted.sum(), minutes.sum()) and (
+        ceiling is None
+        or (shifted <= ceiling.fillna(48.0).to_numpy() + 1e-9).all()
+    ):
         return shifted
-    return scale_to_total(pd.Series(shifted), total=minutes.sum(), cap=48.0).to_numpy()
+    scaled = scale_to_total(
+        pd.Series(shifted), total=minutes.sum(), cap=48.0, caps=ceiling
+    )
+    return scaled.to_numpy()
 
 
 def starter_minutes_by_margin(stints, team_games):

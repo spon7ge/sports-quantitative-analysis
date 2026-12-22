@@ -35,6 +35,25 @@ def test_sparse_exact_pool_falls_back_to_same_minutes_bucket():
     assert error == -2
 
 
+def test_sample_clips_each_draw_at_the_players_minutes_cap():
+    rows = _predictions([(True, 40.0, 40.0), (False, 20.0, 44.0)])
+    distribution = MinutesDistribution.from_predictions(rows, min_pool_size=1)
+    rotation = pd.DataFrame(
+        {
+            "proj_min": [40.0] * 5 + [20.0, 20.0],
+            "starter": [True] * 5 + [False, False],
+            "min_cap": [48.0] * 5 + [24.0, 48.0],
+        },
+        index=pd.Index(range(1, 8), name="player_id"),
+    )
+
+    sampled = distribution.sample(rotation, np.random.default_rng(3))
+
+    assert sampled.sum() == pytest.approx(240)
+    # Bench player 6 draws 44 minutes; his cap is 24.
+    assert sampled.loc[6] <= 24.0 + 1e-9
+
+
 def test_sample_clips_dnp_and_rescales_team_to_240_with_physical_cap():
     rows = _predictions([(True, 40.0, 40.0), (False, 10.0, 0.0)])
     distribution = MinutesDistribution.from_predictions(rows, min_pool_size=1)

@@ -139,6 +139,10 @@ class MinutesDistribution:
                 z = rng.normal(0.0, script_sd)
                 shift = np.where(starter, z, 0.0) - np.where(bench, z * starter.sum() / bench.sum(), 0.0)
         sampled = (projected + np.asarray(errors) + shift).clip(lower=0, upper=48)
+        caps = None
+        if "min_cap" in rotation.columns:
+            caps = pd.to_numeric(rotation["min_cap"], errors="coerce")
+            sampled = sampled.where(caps.isna(), sampled.clip(upper=caps))
         sampled[~dressed] = 0.0
 
         if sampled.gt(0).sum() < 5:
@@ -149,7 +153,7 @@ class MinutesDistribution:
                 if sampled.gt(0).sum() == 5:
                     break
 
-        return scale_to_total(sampled, total=240.0, cap=48.0)
+        return scale_to_total(sampled, total=240.0, cap=48.0, caps=caps)
 
     def summary(self, rotation, n=10_000, seed=None, over=(), script_sd=0.0):
         """Each player's regulation-minute distribution over `n` draws of sample.

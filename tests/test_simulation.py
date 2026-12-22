@@ -136,8 +136,10 @@ def test_simulation_accepts_rotation_outputs_and_component_models():
     assert set(players["player_id"]).isdisjoint({98, 99})
     assert len(games) == 10
     assert (games["home_poss"] >= 100).all()
-    # The last two minutes run on a clock, so one team can get the last possession.
-    assert (games["home_poss"] - games["away_poss"]).abs().le(1).all()
+    # Each period's last two minutes run on a clock, so one team can get
+    # the last possession of that period.
+    gap = (games["home_poss"] - games["away_poss"]).abs()
+    assert gap.le(1 + games["ot"]).all()
     player_points = players.groupby(["sim", "team"])["pts"].sum()
     assert player_points.xs("home", level="team").equals(
         games.set_index("sim")["home_pts"]
@@ -233,15 +235,23 @@ def test_both_teams_share_one_blowout_draw_that_moves_starter_minutes():
     by_sim = first.pivot(index="sim", columns="team", values="min")
     scores = games.set_index("sim").loc[by_sim.index]
     margin = (scores["home_pts"] - scores["away_pts"]).abs()
-    assert set(by_sim["home"].round(6)).issubset({38.0, 42.0})
     np.testing.assert_allclose(by_sim["home"], by_sim["away"])
-    blowouts = by_sim["home"].eq(38.0)
-    assert blowouts.any() and (~blowouts).any()
+    # Centered on this matchup's reported trigger rate, so starters average the projection.
+    assert abs(simulator._center_rate - games["blowout"].mean()) < 0.05
+    assert abs(by_sim["home"].mean() - 40.0) < 0.2
+    blowouts = by_sim["home"] < 40.0
+    close = by_sim["home"] > 40.0
+    assert blowouts.any() and close.any()
+    np.testing.assert_allclose(
+        by_sim.loc[close, "home"].mean() - by_sim.loc[blowouts, "home"].mean(),
+        4.0,
+        atol=0.05,
+    )
     # Blowout minutes follow the simulated score, not a pre-tip coin flip.
     assert margin[blowouts].mean() > margin[~blowouts].mean() + 5
     bench = regulation[regulation["player_id"].eq(6)]
     bench_by_sim = bench.groupby("sim")["min"].first()
-    assert set(bench_by_sim.round(6)).issubset({15.0, 25.0})
+    assert bench_by_sim.min() < 20.0 < bench_by_sim.max()
 
 
 def test_blowout_minutes_stay_off_when_the_lead_threshold_cannot_be_reached():
@@ -254,7 +264,66 @@ def test_blowout_minutes_stay_off_when_the_lead_threshold_cannot_be_reached():
 
     regulation = players.merge(games[["sim", "ot"]], on="sim").query("ot == 0")
     starters = regulation[regulation["player_id"].isin([1, 11])]
-    assert starters["min"].round(6).eq(42.0).all()
+    # No game can trigger, so the realized rate is 0 and minutes stay on the projection.
+    assert starters["min"].round(6).eq(40.0).all()
+    assert games["blowout"].eq(False).all()
+
+
+def test_blowout_window_is_the_last_six_minutes_of_regulation():
+    simulator, pace = _simulator(blowout_lead=200)
+    rotation, away = _seven_man_rotations()
+    first_late: list[int] = []
+    original = simulator._maybe_blowout
+
+    def spy(home, away, blowout, late_enough):
+        if late_enough and not first_late:
+            first_late.append(home.poss + away.poss)
+        return original(home, away, blowout, late_enough)
+
+    simulator._maybe_blowout = spy
+    simulator.run(rotation, away, pace, n=1, before="2026-12-13")
+
+    # Pace 100 with a 2-minute end-game clock: 192 paced possessions over 46
+    # minutes. Six minutes left is 42/46 of that stretch, about 175 possessions.
+    # The old 0.875 share of paced play opened near 168, with 7.75 minutes left.
+    assert first_late
+    assert 174 <= first_late[0] <= 178
+
+
+def test_default_margin_reversion_is_about_three_thousandths():
+    simulator, _ = _simulator()
+    assert simulator.margin_reversion == 0.003
+
+
+def test_reversion_pulls_toward_the_matchup_mean_and_keeps_that_mean():
+    home, away = _six_man_rotations()
+    independent, pace = _simulator(
+        margin_reversion=0.0, home_court=1.4, seed=3, box=_unequal_box()
+    )
+    coupled, _ = _simulator(
+        margin_reversion=0.003, home_court=1.4, seed=3, box=_unequal_box()
+    )
+
+    _, wide = independent.run(home, away, pace, n=800, before="2026-12-13")
+    seen = []
+    original = coupled._apply_game_scoring
+
+    def spy(home_team, away_team):
+        original(home_team, away_team)
+        if coupled.margin_reversion > 0:
+            seen.append(coupled._expected_margin)
+
+    coupled._apply_game_scoring = spy
+    _, tight = coupled.run(home, away, pace, n=800, before="2026-12-13")
+
+    wide_margin = wide["home_pts"] - wide["away_pts"]
+    tight_margin = tight["home_pts"] - tight["away_pts"]
+    # One matchup mean for every reported game. A play-point target would
+    # move whenever the drawn rates move.
+    assert len(set(np.round(seen, 6))) == 1
+    assert abs(coupled._expected_margin - wide_margin.mean()) < 1.5
+    assert abs(tight_margin.mean() - wide_margin.mean()) < 1.5
+    assert tight_margin.std() < wide_margin.std() - 0.3
 
 
 def test_margin_reversion_tightens_margins_and_leaves_mean_total_alone():
@@ -278,8 +347,8 @@ def test_home_court_raises_the_home_margin_by_about_the_configured_points():
     neutral, pace = _simulator(home_court=0.0, margin_reversion=0.0, seed=5)
     home_edge, _ = _simulator(home_court=1.4, margin_reversion=0.0, seed=5)
 
-    _, even = neutral.run(rotation, away, pace, n=800, before="2026-12-13")
-    _, tilted = home_edge.run(rotation, away, pace, n=800, before="2026-12-13")
+    _, even = neutral.run(rotation, away, pace, n=2000, before="2026-12-13")
+    _, tilted = home_edge.run(rotation, away, pace, n=2000, before="2026-12-13")
 
     even_margin = (even["home_pts"] - even["away_pts"]).mean()
     tilted_margin = (tilted["home_pts"] - tilted["away_pts"]).mean()
@@ -411,11 +480,117 @@ def test_each_simulated_game_draws_scoring_rates(monkeypatch):
     simulator.run(
         rotation, away, pace, n=3, before="2026-12-13", sample_minutes=fixed
     )
-    assert draws["n"] == 6
+    # Calibration plays the matchup once with reversion off, then the
+    # reported n games draw rates again.
+    assert draws["n"] == 12
+
+
+def test_market_targets_none_match_the_unanchored_run_for_the_same_seed():
+    home, away = _six_man_rotations()
+    baseline, pace = _simulator(seed=21)
+    anchored, _ = _simulator(seed=21)
+
+    base_players, base_games = baseline.run(
+        home, away, pace, n=40, before="2026-12-13"
+    )
+    none_players, none_games = anchored.run(
+        home,
+        away,
+        pace,
+        n=40,
+        before="2026-12-13",
+        target_spread=None,
+        target_total=None,
+    )
+
+    pd.testing.assert_frame_equal(base_players, none_players)
+    pd.testing.assert_frame_equal(base_games, none_games)
+
+
+def test_target_spread_moves_the_average_margin_to_the_home_line():
+    home, away = _six_man_rotations()
+    for line, expected_margin in ((-1.5, 1.5), (-10.5, 10.5), (10.5, -10.5)):
+        simulator, pace = _simulator(
+            seed=8, market_pilot_n=400, market_max_iter=10
+        )
+        _, games = simulator.run(
+            home,
+            away,
+            pace,
+            n=1600,
+            before="2026-12-13",
+            target_spread=line,
+        )
+        margin = games["home_pts"] - games["away_pts"]
+        assert abs(margin.mean() - expected_margin) < 1.25
+        outcome = TeamOutcome(
+            pd.DataFrame(
+                {
+                    "sim": games["sim"],
+                    "team": "home",
+                    "player_id": 1,
+                    "min": 40,
+                    "pts": games["home_pts"],
+                    "reb": 0,
+                    "ast": 0,
+                }
+            ),
+            games,
+        )
+        cover = outcome.spread(line)
+        # Home is favored when the home line is negative. Covering that
+        # number is margin + line > 0, the same convention as spread().
+        assert abs(cover["home"] - cover["away"]) < 0.12
+
+
+def test_target_total_hits_the_market_total_without_moving_the_margin():
+    home, away = _six_man_rotations()
+    plain, pace = _simulator(seed=4, market_pilot_n=400)
+    anchored, _ = _simulator(seed=4, market_pilot_n=400, market_max_iter=10)
+
+    _, raw = plain.run(home, away, pace, n=1600, before="2026-12-13")
+    raw_margin = (raw["home_pts"] - raw["away_pts"]).mean()
+    raw_total = (raw["home_pts"] + raw["away_pts"]).mean()
+    target_total = raw_total + 8.0
+
+    _, games = anchored.run(
+        home,
+        away,
+        pace,
+        n=1600,
+        before="2026-12-13",
+        target_total=target_total,
+    )
+    margin = (games["home_pts"] - games["away_pts"]).mean()
+    total = (games["home_pts"] + games["away_pts"]).mean()
+    assert abs(total - target_total) < 2.0
+    assert abs(margin - raw_margin) < 1.25
+
+
+def test_spread_and_total_targets_can_be_hit_together():
+    home, away = _six_man_rotations()
+    simulator, pace = _simulator(
+        seed=12, market_pilot_n=400, market_max_iter=10
+    )
+    _, games = simulator.run(
+        home,
+        away,
+        pace,
+        n=1600,
+        before="2026-12-13",
+        target_spread=-8.5,
+        target_total=220.0,
+    )
+    margin = (games["home_pts"] - games["away_pts"]).mean()
+    total = (games["home_pts"] + games["away_pts"]).mean()
+    assert abs(margin - 8.5) < 1.25
+    assert abs(total - 220.0) < 1.5
 
 
 def _simulator(**options):
-    box = _box()
+    box = options.pop("box", None)
+    if box is None:
+        box = _box()
     usage = Usage(
         box[
             [
@@ -486,6 +661,14 @@ def _simulator(**options):
         usage, scoring, assists, rebounds, distribution, **options
     )
     return simulator, 100.0
+
+
+def _unequal_box():
+    box = _box()
+    home = box["team_id"].eq(10)
+    box.loc[home, ["fgm", "fg3_m", "ftm"]] = [8.0, 3.0, 2.0]
+    box.loc[~home, ["fgm", "fg3_m", "ftm"]] = [3.0, 1.0, 1.0]
+    return box
 
 
 def _six_man_rotations():
