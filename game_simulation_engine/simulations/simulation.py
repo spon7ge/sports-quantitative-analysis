@@ -15,6 +15,12 @@ from game_simulation_engine.minutes.overtime import (
     OT_MINUTES,
     overtime_period_minutes,
 )
+from game_simulation_engine.minutes.substitutions import (
+    FloorState,
+    load_rotation_stints,
+    reconcile_draw,
+    team_on_floor_profile,
+)
 from game_simulation_engine.scoring.scoring import POINTS
 from game_simulation_engine.simulations.score_time import (
     apply_to_rates,
@@ -153,6 +159,13 @@ class _Team:
         self.rebound_rates = rebounds.rotation_rates(self.ids, before)
         self.team_id = _team_id(rotation)
         self.defense_faced = {}
+        self.use_floor = False
+        self.profile = None
+        self.starters = (
+            rotation["starter"].to_numpy(dtype=bool)
+            if "starter" in rotation.columns
+            else np.zeros(len(self.ids), dtype=bool)
+        )
         self.set_minutes(self.projected)
 
     def draw_scoring(self, rng):
@@ -165,13 +178,57 @@ class _Team:
     def set_minutes(self, minutes):
         """Weight usage, assists and rebounds by one simulation's regulation minutes."""
         self.minutes = np.asarray(minutes, dtype=float)
+        self.drawn = self.minutes.copy()
         self.ot_period = np.zeros_like(self.minutes)
+        if getattr(self, "use_floor", False):
+            if self.floor is None:
+                self.floor = FloorState(
+                    self.ids,
+                    self.starters,
+                    self.minutes,
+                    getattr(self, "profile", None),
+                )
+            else:
+                self.floor.target = self.minutes.copy()
+            self._weight_floor()
+            return
+        self.floor = None
         self._weight(self.minutes)
 
     def start_overtime(self):
         """Hand the floor to the overtime five for the rest of the game."""
         self.ot_period = overtime_period_minutes(self.minutes)
+        if self.floor is not None:
+            order = np.argsort(-self.minutes)
+            self.floor.on_floor = [int(i) for i in order[:5]]
+            self.floor.target = self.minutes + self.ot_period
+            self.floor.stint_seconds = 0.0
+            self._weight_floor()
+            return
         self._weight(self.ot_period * 48 / OT_MINUTES)
+
+    def _weight_floor(self):
+        minutes = np.zeros(len(self.ids), dtype=float)
+        minutes[self.floor.on_floor] = 48.0
+        self._weight(minutes)
+
+    def credit_floor(self, seconds):
+        if self.floor is None:
+            return
+        self.floor.credit(seconds)
+
+    def maybe_substitute(self, elapsed, remaining, force=False):
+        if self.floor is None:
+            return False
+        changed = self.floor.maybe_substitute(elapsed, remaining, force=force)
+        if changed:
+            self._weight_floor()
+        return changed
+
+    def reported_minutes(self, ot):
+        if self.floor is not None:
+            return self.floor.realized
+        return self.minutes + ot * self.ot_period
 
     def _weight(self, minutes):
         """Play, assist and rebound weights for minutes on a 48-minute scale."""
@@ -215,6 +272,8 @@ class SimulateGame:
         market_total_tol=MARKET_TOTAL_TOL,
         market_max_shift=MARKET_MAX_SHIFT,
         score_time=False,
+        substitutions=False,
+        stints=None,
     ):
         """
         usage, scoring, assists, rebounds: simulator component models
@@ -249,6 +308,10 @@ class SimulateGame:
             lead and quarter before the last two minutes. False keeps the
             old fixed-possession loop. Live default is off: it did not get
             closer on both halftime checks, and the 98-game replay got worse.
+        substitutions: put five players on the floor and change that five at
+            stoppages. False keeps the current minute-weighted engine.
+        stints: optional built stints with game_date. None loads usable
+            data/PlayByPlay/built games from 2020-21 onward.
         """
         if end_game is _FITTED:
             end_game = EndGamePolicy.load()
@@ -272,7 +335,13 @@ class SimulateGame:
         self.market_total_tol = _nonnegative("market_total_tol", market_total_tol)
         self.market_max_shift = _nonnegative("market_max_shift", market_max_shift)
         self.score_time = bool(score_time)
+        self.substitutions = bool(substitutions)
+        self.stints = stints
         self._seed = seed
+        self.last_lineup_ok = True
+        self._gap_rows = []
+        self._draw_notes = []
+        self.last_pair_minutes = []
         self.rng = np.random.default_rng(seed)
         self._expected_margin = 0.0
         self._expected_total = None
@@ -344,6 +413,12 @@ class SimulateGame:
         home.defense_faced = self.scoring.defense(away.team_id, before)
         away.defense_faced = self.scoring.defense(home.team_id, before)
         constants = self.rebounds.league_constants(before)
+        self.last_lineup_ok = True
+        self._gap_rows = []
+        self._draw_notes = []
+        self.last_pair_minutes = []
+        if self.substitutions:
+            self._arm_floors(home, away, before)
 
         self._market_home_shift = 0.0
         self._market_away_shift = 0.0
@@ -411,15 +486,33 @@ class SimulateGame:
                 target_spread,
                 target_total,
             )
+        # Calibration plays are not part of the reported sample.
+        self.last_pair_minutes = []
+        self._gap_rows = []
+        self._draw_notes = []
         players, games = self._play(
             home, away, pace, constants, n, sample_minutes
         )
 
         columns = ["sim", "team", "player_id", "min", *STATS]
+        if self.substitutions:
+            columns.append("min_drawn")
         players = pd.DataFrame(players).reindex(columns=columns)
         players[STATS] = players[STATS].fillna(0).astype(int)
         players["reb"] = players["oreb"] + players["dreb"]
         return players, pd.DataFrame(games)
+
+    def minute_gap_report(self):
+        """Mean absolute gap between realized and drawn minutes, by player."""
+        if not self._gap_rows:
+            return pd.DataFrame(columns=["player_id", "mae", "mean_drawn", "mean_realized"])
+        rows = pd.DataFrame(self._gap_rows)
+        grouped = rows.groupby("player_id", as_index=False).agg(
+            mae=("gap", "mean"),
+            mean_drawn=("drawn", "mean"),
+            mean_realized=("realized", "mean"),
+        )
+        return grouped
 
     def _calibrate_matchup(
         self,
@@ -595,6 +688,8 @@ class SimulateGame:
         players, games = [], []
         for sim in range(n):
             for side, team in (("home", home), ("away", away)):
+                if self.substitutions:
+                    team.floor = None
                 team.set_minutes(
                     self._draw_minutes(side, team, sample_minutes)
                 )
@@ -622,10 +717,37 @@ class SimulateGame:
                     }
                     for pid, m, box in zip(
                         team.ids,
-                        (team.minutes + ot * team.ot_period).tolist(),
+                        team.reported_minutes(ot).tolist(),
                         team.box,
                     )
                 ]
+                if self.substitutions:
+                    for row, drawn, realized in zip(
+                        players[-len(team.ids) :],
+                        team.drawn.tolist(),
+                        team.reported_minutes(ot).tolist(),
+                    ):
+                        row["min_drawn"] = drawn + (
+                            0.0 if ot == 0 else float(team.ot_period[team.ids.index(row["player_id"])])
+                        )
+                        self._gap_rows.append(
+                            {
+                                "player_id": row["player_id"],
+                                "drawn": row["min_drawn"],
+                                "realized": realized,
+                                "gap": abs(realized - row["min_drawn"]),
+                            }
+                        )
+                    if team.floor is not None and not team.floor.ok:
+                        self.last_lineup_ok = False
+                    if team.floor is not None:
+                        self.last_pair_minutes.append(
+                            {
+                                "sim": sim,
+                                "team": side,
+                                "pairs": dict(team.floor.pair_minutes),
+                            }
+                        )
             games.append(game)
         return players, games
 
@@ -651,11 +773,17 @@ class SimulateGame:
         if sample_minutes is not None:
             drawn = sample_minutes(side, team.ids, team.projected, self.rng)
             team.base_minutes = np.asarray(drawn, dtype=float)
+            if self.substitutions:
+                team.base_minutes, note = reconcile_draw(team.base_minutes)
+                self._draw_notes.append(note)
             return _apply_locked_minutes(
                 team.base_minutes, team.ids, getattr(team, "locked_minutes", None)
             )
         drawn = self.minutes_distribution.sample(team.rotation, self.rng)
         drawn = drawn.reindex(team.ids).to_numpy(dtype=float)
+        if self.substitutions:
+            drawn, note = reconcile_draw(drawn)
+            self._draw_notes.append(note)
         team.base_minutes = drawn
         if team.blowout_minutes:
             drawn = blowout_shift(
@@ -731,6 +859,44 @@ class SimulateGame:
             self.scoring.shifted_rates(rates, shift, shift) for rates in team.rates
         ]
 
+    def _arm_floors(self, home, away, before):
+        """Load each team's recent on-floor pattern from built stints."""
+        if self.stints is None:
+            self.stints = load_rotation_stints()
+        for team in (home, away):
+            team.use_floor = True
+            team.profile = team_on_floor_profile(
+                self.stints,
+                team_id=team.team_id,
+                before=before,
+                player_ids=team.ids,
+            )
+            team.floor = None
+
+    def _after_possession(
+        self, home, away, seconds, elapsed, remaining, constants, force=False
+    ):
+        """Credit floor time and allow a stoppage substitution."""
+        if not self.substitutions:
+            return
+        if seconds > 0:
+            home.credit_floor(seconds)
+            away.credit_floor(seconds)
+        changed = home.maybe_substitute(elapsed, remaining, force=force)
+        changed = away.maybe_substitute(elapsed, remaining, force=force) or changed
+        if home.floor is not None and (
+            len(home.floor.on_floor) != 5 or len(set(home.floor.on_floor)) != 5
+        ):
+            self.last_lineup_ok = False
+        if away.floor is not None and (
+            len(away.floor.on_floor) != 5 or len(set(away.floor.on_floor)) != 5
+        ):
+            self.last_lineup_ok = False
+        if changed:
+            rebound = constants if constants is not None else getattr(self, "_constants", None)
+            if rebound is not None:
+                self._match(home, away, rebound)
+
     def _enter_blowout(self, home, away):
         """Both benches empty together once the simulated lead is a blowout."""
         for team in (home, away):
@@ -750,6 +916,8 @@ class SimulateGame:
                     shifted, team.ids, getattr(team, "locked_minutes", None)
                 )
             )
+            if team.floor is not None:
+                team.maybe_substitute(0.0, 1.0, force=True)
 
     def _maybe_blowout(self, home, away, blowout, late_enough):
         if blowout or not late_enough or self.blowout_rate <= 0:
@@ -772,6 +940,7 @@ class SimulateGame:
         """Play one game, overtime included. Returns (overtimes, blowout)."""
         home.reset()
         away.reset()
+        self._constants = constants
         first, second = (home, away) if self.rng.random() < 0.5 else (away, home)
         n_poss = max(1, int(round(self.rng.normal(pace, self.pace_sd))))
         self._pace_for_progress = 2.0 * max(n_poss, 1)
@@ -789,6 +958,9 @@ class SimulateGame:
             paced = int(round(n_poss * (period_seconds - end) / 2880))
             n_loop = paced if end else max(1, paced)
             paced_seconds = period_seconds - end
+            pair_seconds = 0.0 if n_loop <= 0 else paced_seconds / n_loop
+            poss_seconds = pair_seconds / 2.0
+            period_elapsed = 0.0 if ot == 0 else 48 * 60
             for i in range(n_loop):
                 if ot == 0:
                     elapsed = 0.0 if n_loop <= 0 else paced_seconds * i / n_loop
@@ -798,12 +970,38 @@ class SimulateGame:
                         blowout,
                         late_enough=late_fourth(period_seconds - elapsed),
                     )
+                    if self.substitutions and i == 0:
+                        self._after_possession(
+                            home, away, 0.0, elapsed, period_seconds - elapsed, constants, force=True
+                        )
                 self._possession(first, second)
+                period_elapsed += poss_seconds
+                self._after_possession(
+                    home,
+                    away,
+                    poss_seconds,
+                    period_elapsed if ot == 0 else period_elapsed,
+                    max(period_seconds - (period_elapsed if ot == 0 else 0.0), 0.0),
+                    constants,
+                )
                 self._possession(second, first)
+                period_elapsed += poss_seconds
+                self._after_possession(
+                    home,
+                    away,
+                    poss_seconds,
+                    period_elapsed if ot == 0 else period_elapsed,
+                    max(period_seconds - (period_elapsed if ot == 0 else 0.0), 0.0),
+                    constants,
+                )
             if end:
                 blowout = self._end_phase(
                     first, second, end, home, away, blowout, ot == 0
                 )
+            if self.substitutions and ot == 0:
+                for team in (home, away):
+                    if team.floor is not None:
+                        team.floor.close_to_target(48 * 60)
             if home.pts != away.pts:
                 if ot == 0:
                     home.reg_poss = home.poss
@@ -849,11 +1047,25 @@ class SimulateGame:
                         offense.pts - defense.pts, quarter, clock
                     )
                     self._possession(offense, defense, score_effect=effect)
-                    clock -= base_dur * effect.pace
+                    spent = min(base_dur * effect.pace, max(clock - end, 0.0))
+                    clock -= spent
+                    elapsed = (period_seconds - clock) if ot == 0 else (48 * 60 + (period_seconds - clock))
+                    self._after_possession(
+                        home,
+                        away,
+                        spent,
+                        elapsed,
+                        max(clock, 0.0),
+                        constants,
+                    )
             if end:
                 blowout = self._end_phase(
                     first, second, end, home, away, blowout, ot == 0
                 )
+            if self.substitutions and ot == 0:
+                for team in (home, away):
+                    if team.floor is not None:
+                        team.floor.close_to_target(48 * 60)
             if home.pts != away.pts:
                 if ot == 0:
                     home.reg_poss = home.poss
@@ -886,6 +1098,7 @@ class SimulateGame:
                 )
             margin = offense.pts - defense.pts
             p_foul, open_seconds, p_three = self.end_game.lookup(margin, clock)
+            before = clock
             if self.rng.random() < p_foul:
                 clock -= self.end_game.foul_seconds
                 self._possession(offense, defense, play="foul")
@@ -901,6 +1114,11 @@ class SimulateGame:
                     play="three" if forced else None,
                     shift=self.end_game.shot_shift(max(clock, 0.0)),
                 )
+            spent = max(before - max(clock, 0.0), 0.0)
+            elapsed = (48 * 60 - max(clock, 0.0)) if regulation else (48 * 60 + (OT_MINUTES * 60 - max(clock, 0.0)))
+            self._after_possession(
+                home, away, spent, elapsed, max(clock, 0.0), None
+            )
             offense, defense = defense, offense
         return blowout
 
