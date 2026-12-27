@@ -1,3 +1,4 @@
+import math
 import warnings
 from typing import NamedTuple
 
@@ -39,6 +40,13 @@ DEFENSE_PRIORS = {
     "corner3": np.inf,
     "above_break3": np.inf,
 }
+# Opponent plays of league average blended into each defense's forced-turnover
+# and shooting-foul rates. Fit on 2020-21 through 2024-25; both beat the league
+# rate on 2025-26 (first half of each team's games predicting the second).
+EVENT_DEFENSE_PRIORS = {
+    "tov": 1200.0,
+    "ft_trip": 1820.0,
+}
 PRIORS = {
     "play_mix": 50,
     "fg2_pct": 50,
@@ -52,17 +60,20 @@ PRIORS = {
     "trip3_rate": 20,
     "and1_rate": 50,
     **{f"{zone}_def": prior for zone, prior in DEFENSE_PRIORS.items()},
+    "tov_def": EVENT_DEFENSE_PRIORS["tov"],
+    "ft_trip_def": EVENT_DEFENSE_PRIORS["ft_trip"],
 }
 # Logit-scale SD of one field-goal shock shared by a team in a simulated game.
 # 0.08 is about two percentage points on a 45% shooter, since the logit slope
-# there is p(1-p) ≈ 0.25. It is a scale choice, not a backtest fit: large
-# enough that teammates' make rates move together, small next to shot noise.
-TEAM_SHOOTING_SHOCK_SD = 0.08
+# there is p(1-p) ≈ 0.25. Zero turns it off: replayed 2026-27 games were already
+# more spread out than real ones, and the shock widened them further.
+TEAM_SHOOTING_SHOCK_SD = 0.0
 
 _BOX_COLUMNS = ["game_id", "game_date", "player_id", "min", "fgm", "fga", "fg3_m", "fg3_a", "ftm", "fta", "tov"]
 _TEAM_COLUMNS = ["team_id", "home_team_id", "away_team_id"]
 _EVENT_COLUMNS = ["gameId", "player_id", "actionType", "subType", "shotArea", *_TEAM_COLUMNS]
 _DEFENSE_COLUMNS = [c for z in ZONE_SHOTS for c in (z, f"{z}_m")]
+_EVENT_DEFENSE_COLUMNS = ["tov", "ft_trip", "plays"]
 _COUNT_COLUMNS = ["tov", "ft_trip", "trip3", "and1", "fgm", *[c for z in ZONE_SHOTS for c in (z, f"{z}_m")]]
 
 
@@ -152,6 +163,64 @@ def pbp_defense_counts(pbp):
     return counts.rename_axis(["game_id", "team_id"]).reset_index()
 
 
+def pbp_defense_event_counts(pbp):
+    """Per (game_id, team_id): opponent turnovers, shooting-foul trips and plays.
+
+    team_id is the defense. A play is a shot, a turnover, or the first free
+    throw of a 2- or 3-shot trip. Feeds without team ids come back empty.
+    """
+    if any(column not in pbp.columns for column in _TEAM_COLUMNS):
+        return pd.DataFrame(columns=["game_id", "team_id", *_EVENT_DEFENSE_COLUMNS])
+    sub = pbp["subType"].fillna("")
+    action = pbp["actionType"]
+    shot = action.isin(["Made Shot", "Missed Shot"])
+    tov = action.eq("Turnover")
+    ft = (action == "Free Throw") & ~sub.str.contains(
+        "Technical|Flagrant|Clear Path", case=False
+    )
+    trip = ft & sub.str.contains(r"1 of [23]")
+    rows = pbp.loc[shot | tov | trip]
+    if rows.empty:
+        return pd.DataFrame(columns=["game_id", "team_id", *_EVENT_DEFENSE_COLUMNS])
+    defense = np.where(
+        rows["team_id"] == rows["home_team_id"], rows["away_team_id"], rows["home_team_id"]
+    )
+    flags = pd.DataFrame(
+        {
+            "tov": tov.loc[rows.index].astype(int),
+            "ft_trip": trip.loc[rows.index].astype(int),
+            "plays": 1,
+        },
+        index=rows.index,
+    )
+    keys = [rows["gameId"].astype(str), pd.Series(defense, index=rows.index).astype(int)]
+    counts = flags.groupby(keys).sum()
+    return counts.rename_axis(["game_id", "team_id"]).reset_index()
+
+
+def fit_defense_event_priors(counts):
+    """Prior plays for shrinking a defense's forced turnover and foul rates.
+
+    Same method of moments as fit_defense_priors: leftover spread after
+    binomial noise is the true team spread, and the prior is p(1-p) over that
+    variance. A rate with no spread beyond noise gets infinity.
+    """
+    totals = counts.groupby("team_id")[_EVENT_DEFENSE_COLUMNS].sum()
+    priors = {}
+    attempts = totals["plays"]
+    for name in ("tov", "ft_trip"):
+        used = attempts[attempts > 0]
+        if used.empty:
+            priors[name] = np.inf
+            continue
+        made = totals.loc[used.index, name]
+        league = made.sum() / used.sum()
+        noise = (league * (1 - league) / used).mean()
+        spread = (made / used).var() - noise
+        priors[name] = league * (1 - league) / spread if spread > 0 else np.inf
+    return pd.Series(priors)
+
+
 def fit_defense_priors(counts):
     """Prior shots per zone for shrinking defenses, from pbp_defense_counts rows.
 
@@ -204,6 +273,13 @@ def _expit(x):
     return 1.0 / (1.0 + np.exp(-np.clip(x, -60.0, 60.0)))
 
 
+def _shifted_make(p, shift):
+    """One make rate moved on the logit scale. _expit(_logit(p) + shift) on floats."""
+    p = min(max(p, 1e-6), 1.0 - 1e-6)
+    x = math.log(p) - math.log1p(-p) + shift
+    return 1.0 / (1.0 + math.exp(-min(max(x, -60.0), 60.0)))
+
+
 def _dirichlet_rows(rng, alpha):
     """One Dirichlet draw per row. Zero concentrations stay zero."""
     active = alpha > 0
@@ -229,6 +305,18 @@ def _beta_rows(rng, mean, n):
     return np.where(valid, drawn, mean)
 
 
+class _DrawPlan(NamedTuple):
+    """The parts of a posterior that are the same in every game."""
+
+    alpha: np.ndarray
+    make_mean: np.ndarray
+    valid: np.ndarray
+    a: np.ndarray
+    b: np.ndarray
+    shots: tuple
+    held: tuple
+
+
 class RatePosterior(NamedTuple):
     """Shrunk rates and sample sizes for one team, computed once and drawn per game."""
 
@@ -237,6 +325,7 @@ class RatePosterior(NamedTuple):
     mix_n: np.ndarray
     make_n: np.ndarray
     make_names: tuple
+    plan: _DrawPlan | None = None
 
 
 class Scoring:
@@ -249,6 +338,7 @@ class Scoring:
         half_life=20,
         priors=None,
         team_shock_sd=TEAM_SHOOTING_SHOCK_SD,
+        defense_events=False,
     ):
         """
         box: one row per player per game from load_playerlogs, with
@@ -260,10 +350,14 @@ class Scoring:
         priors: overrides for PRIORS, the plays/attempts of league average blended into each player's rates
         team_shock_sd: logit-scale SD of the field-goal shock shared inside one draw_rates call.
              Pass 0 to draw every player's make rates independently.
+        defense_events: pull opponent turnover and shooting-foul shares toward
+             this defense. False leaves the play mix on the offense alone.
+             Live default is off: the Dec 4–22 replay did not improve.
         """
         self.half_life = half_life
         self.priors = {**PRIORS, **(priors or {})}
         self.team_shock_sd = _shock_sd(team_shock_sd)
+        self.defense_events = bool(defense_events)
 
         box = box[box["min"] > 0].copy()
         box["game_date"] = pd.to_datetime(box["game_date"])
@@ -292,6 +386,11 @@ class Scoring:
             if box.empty:
                 raise ValueError("no play-by-play gameId/player_id matches box game_id/player_id; check id formats")
             defense = pbp_defense_counts(pbp)
+            events = pbp_defense_event_counts(pbp)
+            if not events.empty:
+                defense = defense.merge(events, on=["game_id", "team_id"], how="left")
+                for column in _EVENT_DEFENSE_COLUMNS:
+                    defense[column] = defense[column].fillna(0)
             defense["game_date"] = defense["game_id"].map(dates)
             defense = defense.dropna(subset=["game_date"])
             if not defense.empty:
@@ -392,6 +491,27 @@ class Scoring:
                 continue
             allowed = (weighted[f"{z}_m"] + prior * rate) / (weighted[z] + prior)
             shifts[f"{z}_pct"] = float(_logit(allowed) - _logit(rate))
+        if (
+            self.defense_events
+            and "plays" in team.columns
+            and float(team["plays"].sum()) > 0
+        ):
+            league_events = games[_EVENT_DEFENSE_COLUMNS].sum()
+            league_plays = float(league_events["plays"])
+            weighted_events = team[_EVENT_DEFENSE_COLUMNS].mul(
+                0.5 ** (age / self.half_life), axis=0
+            ).sum()
+            if league_plays > 0:
+                for name in ("tov", "ft_trip"):
+                    rate = float(league_events[name] / league_plays)
+                    prior = self.priors[f"{name}_def"]
+                    if rate <= 0 or not np.isfinite(prior):
+                        shifts[name] = 1.0
+                        continue
+                    allowed = (weighted_events[name] + prior * rate) / (
+                        weighted_events["plays"] + prior
+                    )
+                    shifts[name] = float(allowed / rate)
         return shifts
 
     def player_rates(self, before=None):
@@ -422,12 +542,39 @@ class Scoring:
         attempts = make_n.reindex(list(ids))
         for name in attempts.columns:
             attempts[name] = attempts[name].fillna(self.priors[name])
-        return RatePosterior(
+        posterior = RatePosterior(
             ids,
             aligned,
             mix,
             attempts.to_numpy(dtype=float),
             tuple(attempts.columns),
+        )
+        return posterior._replace(plan=self._draw_plan(posterior)) if ids else posterior
+
+    def _draw_plan(self, posterior):
+        """Unpack one posterior so each game draws from arrays."""
+        means = posterior.rates
+        mix_mean = np.clip(means[list(self.mix)].to_numpy(dtype=float), 0.0, None)
+        if not np.isfinite(mix_mean).all() or np.any(mix_mean.sum(axis=1) <= 0):
+            raise ValueError("play mix is undefined; cannot draw a Dirichlet mix")
+        names = posterior.make_names
+        mean = means[list(names)].to_numpy(dtype=float)
+        n = np.asarray(posterior.make_n, dtype=float)
+        valid = np.isfinite(mean) & np.isfinite(n) & (n > 0) & (mean > 0) & (mean < 1)
+        held_names = [c for c in means.columns if c not in self.mix and c not in names]
+        held = means[held_names].to_numpy(dtype=float).tolist()
+        return _DrawPlan(
+            alpha=mix_mean * posterior.mix_n[:, None],
+            make_mean=mean,
+            valid=valid,
+            a=np.where(valid, mean * n, 1.0),
+            b=np.where(valid, (1.0 - mean) * n, 1.0),
+            shots=tuple(
+                (names.index(f"{shot}_pct"), f"{shot}_pct")
+                for shot in self.shots
+                if f"{shot}_pct" in names
+            ),
+            held=tuple(dict(zip(held_names, row)) for row in held),
         )
 
     def draw_rates(self, posterior, rng, team_shock_sd=None, defense=None):
@@ -453,22 +600,24 @@ class Scoring:
         if not ids:
             return {}
 
-        means = posterior.rates
-        mix_mean = means[list(self.mix)].to_numpy(dtype=float)
-        mix_mean = np.clip(mix_mean, 0.0, None)
-        if not np.isfinite(mix_mean).all() or np.any(mix_mean.sum(axis=1) <= 0):
-            raise ValueError("play mix is undefined; cannot draw a Dirichlet mix")
-        mix = _dirichlet_rows(rng, mix_mean * posterior.mix_n[:, None])
-
-        make_names = posterior.make_names
-        make_mean = means[list(make_names)].to_numpy(dtype=float)
-        drawn_make = _beta_rows(rng, make_mean, posterior.make_n)
+        plan = posterior.plan or self._draw_plan(posterior)
+        mix = _dirichlet_rows(rng, plan.alpha)
+        tov_scale = float(defense.get("tov", 1.0))
+        trip_scale = float(defense.get("ft_trip", 1.0))
+        if tov_scale != 1.0 or trip_scale != 1.0:
+            mix = mix.copy()
+            mix[:, 0] *= tov_scale
+            mix[:, 1] *= trip_scale
+            total = mix.sum(axis=1, keepdims=True)
+            if np.any(total <= 0):
+                raise ValueError("play mix sample size is zero; cannot draw a Dirichlet mix")
+            mix = mix / total
+        drawn_make = plan.make_mean.copy()
+        if plan.valid.any():
+            drawn_make = np.where(plan.valid, rng.beta(plan.a, plan.b), drawn_make)
         shock = float(rng.normal(0.0, shock_sd)) if shock_sd > 0 else 0.0
         if shock or defense:
-            for name in (f"{shot}_pct" for shot in self.shots):
-                if name not in make_names:
-                    continue
-                column = make_names.index(name)
+            for column, name in plan.shots:
                 values = drawn_make[:, column]
                 mask = np.isfinite(values) & (values > 0) & (values < 1)
                 if not mask.any():
@@ -476,25 +625,13 @@ class Scoring:
                 shifted = _expit(_logit(values) + shock + defense.get(name, 0.0))
                 drawn_make[:, column] = np.where(mask, shifted, values)
 
-        held_names = [
-            column
-            for column in means.columns
-            if column not in self.mix and column not in make_names
-        ]
-        held = means[held_names].to_numpy(dtype=float) if held_names else None
         out = {}
-        for i, pid in enumerate(ids):
-            row = {column: float(mix[i, j]) for j, column in enumerate(self.mix)}
-            row.update(
-                {name: float(drawn_make[i, j]) for j, name in enumerate(make_names)}
-            )
-            if held is not None:
-                row.update(
-                    {
-                        column: float(held[i, j])
-                        for j, column in enumerate(held_names)
-                    }
-                )
+        for pid, mix_row, make_row, held in zip(
+            ids, mix.tolist(), drawn_make.tolist(), plan.held
+        ):
+            row = dict(zip(self.mix, mix_row))
+            row.update(zip(posterior.make_names, make_row))
+            row.update(held)
             out[pid] = row
         return out
 
@@ -503,7 +640,7 @@ class Scoring:
         shifted = dict(r)
         for shot in self.shots:
             shift = shift3 if POINTS[shot] == 3 else shift2
-            shifted[f"{shot}_pct"] = float(_expit(_logit(r[f"{shot}_pct"]) + shift))
+            shifted[f"{shot}_pct"] = _shifted_make(r[f"{shot}_pct"], shift)
         return shifted
 
     def simulate_free_throws(self, r, rng, n=2):
@@ -512,7 +649,7 @@ class Scoring:
         ftm = int(made.sum())
         return ("ft_made" if made[-1] else "ft_missed"), None, {"pts": ftm, "fta": n, "ftm": ftm}
 
-    def simulate_play(self, r, rng, three=False):
+    def simulate_play(self, r, rng, three=False, shift=None):
         """
         One play by a player with rates r, from for_rotation or from draw_rates.
         Returns (outcome, shot, stats). outcome is "turnover", "made", "missed", "ft_made" or "ft_missed"
@@ -520,6 +657,8 @@ class Scoring:
         for field goals, else None. stats are box score counts.
         three: the play is a three-point attempt, split across three-point shot
         types by the player's own mix, as a team down late must shoot.
+        shift: optional (two-point, three-point) logit shift on the shot taken.
+        Same result as passing shifted_rates, without copying every rate.
         """
         if three:
             threes = [shot for shot in self.shots if POINTS[shot] == 3]
@@ -527,7 +666,7 @@ class Scoring:
             if weights.sum() <= 0:
                 weights = np.ones(len(threes))
             shot = threes[int(rng.choice(len(threes), p=weights / weights.sum()))]
-            return self._shoot(r, shot, rng)
+            return self._shoot(r, shot, rng, shift)
         u = rng.random()
         if u < r["tov"]:
             return "turnover", None, {"tov": 1}
@@ -542,11 +681,14 @@ class Scoring:
             u -= r[shot]
             if u < 0:
                 break
-        return self._shoot(r, shot, rng)
+        return self._shoot(r, shot, rng, shift)
 
-    def _shoot(self, r, shot, rng):
+    def _shoot(self, r, shot, rng, shift=None):
         three = POINTS[shot] == 3
-        made = bool(rng.random() < r[f"{shot}_pct"])
+        pct = r[f"{shot}_pct"]
+        if shift is not None:
+            pct = _shifted_make(pct, shift[1] if three else shift[0])
+        made = bool(rng.random() < pct)
         stats = {"pts": POINTS[shot] * made, "fga": 1, "fgm": int(made), "fg3a": int(three), "fg3m": int(three and made)}
         if made and rng.random() < r["and1_rate"]:
             ft = int(rng.random() < r["ft_pct"])

@@ -16,14 +16,25 @@ from game_simulation_engine.minutes.overtime import (
     overtime_period_minutes,
 )
 from game_simulation_engine.scoring.scoring import POINTS
+from game_simulation_engine.simulations.score_time import (
+    apply_to_rates,
+    lookup as score_time_lookup,
+)
 
 _FITTED = object()
 # Logit make-rate pull per point of margin away from the matchup's average
 # simulated margin. Independent possessions make margins too wide; this
-# couples the teams while leaving the mean total nearly unchanged. 0.003 is
-# the weaker pull requested after 0.008 over-shrunk live leads. The target
+# couples the teams while leaving the mean total nearly unchanged. Replayed
+# 2026-27 games before Dec 4 fit 0.006; 0.008 over-shrunk live leads. The target
 # is the matchup's unreverted simulated mean, not each game's play-point gap.
-MARGIN_REVERSION = 0.003
+MARGIN_REVERSION = 0.006
+# The same pull on the combined score, toward the matchup's average total. It
+# moves both offenses together, so the margin is unaffected.
+TOTAL_REVERSION = 0.003
+# Share of the average margin taken from results-based team ratings when no
+# spread is given. Box-score rates alone made favorites look too weak.
+RATING_WEIGHT = 0.5
+RATING_BASELINE_N = 2000
 # Home margin edge in points. Split across the two offenses so the total stays put.
 HOME_COURT = 1.4
 # Logit make-rate shift that moves one point of a team's expected score.
@@ -81,6 +92,31 @@ def _positive_int(name, value):
     if number != value or number <= 0:
         raise ValueError(f"{name} must be a positive integer")
     return number
+
+
+def _apply_locked_minutes(drawn, player_ids, locked_minutes):
+    """Hold locked players at the given minutes and rescale the rest to 240."""
+    if not locked_minutes:
+        return drawn
+    minutes = np.asarray(drawn, dtype=float).copy()
+    locked_idx = []
+    locked_sum = 0.0
+    for index, player_id in enumerate(player_ids):
+        if player_id in locked_minutes or int(player_id) in locked_minutes:
+            value = locked_minutes.get(player_id, locked_minutes.get(int(player_id)))
+            minutes[index] = max(0.0, float(value))
+            locked_idx.append(index)
+            locked_sum += minutes[index]
+    if not locked_idx:
+        return minutes
+    unlocked = [i for i in range(len(minutes)) if i not in set(locked_idx)]
+    remaining = max(0.0, 240.0 - locked_sum)
+    if unlocked:
+        weights = np.maximum(minutes[unlocked], 0.0)
+        if weights.sum() <= 0:
+            weights = np.ones(len(unlocked))
+        minutes[unlocked] = weights / weights.sum() * remaining
+    return minutes
 
 
 def _playing(rotation):
@@ -169,6 +205,8 @@ class SimulateGame:
         blowout_cut=STARTER_CUT,
         blowout_lead=BLOWOUT_LEAD,
         margin_reversion=MARGIN_REVERSION,
+        total_reversion=TOTAL_REVERSION,
+        rating_weight=RATING_WEIGHT,
         home_court=HOME_COURT,
         end_game=_FITTED,
         market_pilot_n=MARKET_PILOT_N,
@@ -176,6 +214,7 @@ class SimulateGame:
         market_margin_tol=MARKET_MARGIN_TOL,
         market_total_tol=MARKET_TOTAL_TOL,
         market_max_shift=MARKET_MAX_SHIFT,
+        score_time=False,
     ):
         """
         usage, scoring, assists, rebounds: simulator component models
@@ -192,6 +231,10 @@ class SimulateGame:
         margin_reversion: logit pull per point of margin away from this
             matchup's average simulated margin. 0 leaves possessions
             independent.
+        total_reversion: the same pull on the combined score, toward this
+            matchup's average total. 0 turns it off.
+        rating_weight: share of the average margin taken from rating_margin
+            in run()
         home_court: points added to the home team's expected margin through a
             scoring-rate shift. 0 turns it off.
         end_game: EndGamePolicy for the last two minutes of regulation and of
@@ -202,6 +245,10 @@ class SimulateGame:
         market_margin_tol: stop when the pilot mean margin is this close
         market_total_tol: stop when the pilot mean total is this close
         market_max_shift: largest absolute logit shift applied to either team
+        score_time: change pace, three-point share and make rates with the
+            lead and quarter before the last two minutes. False keeps the
+            old fixed-possession loop. Live default is off: it did not get
+            closer on both halftime checks, and the 98-game replay got worse.
         """
         if end_game is _FITTED:
             end_game = EndGamePolicy.load()
@@ -216,15 +263,19 @@ class SimulateGame:
         self.blowout_cut = _nonnegative("blowout_cut", blowout_cut)
         self.blowout_lead = _nonnegative("blowout_lead", blowout_lead)
         self.margin_reversion = _nonnegative("margin_reversion", margin_reversion)
+        self.total_reversion = _nonnegative("total_reversion", total_reversion)
+        self.rating_weight = min(1.0, _nonnegative("rating_weight", rating_weight))
         self.home_court = _finite("home_court", home_court)
         self.market_pilot_n = _positive_int("market_pilot_n", market_pilot_n)
         self.market_max_iter = _positive_int("market_max_iter", market_max_iter)
         self.market_margin_tol = _nonnegative("market_margin_tol", market_margin_tol)
         self.market_total_tol = _nonnegative("market_total_tol", market_total_tol)
         self.market_max_shift = _nonnegative("market_max_shift", market_max_shift)
+        self.score_time = bool(score_time)
         self._seed = seed
         self.rng = np.random.default_rng(seed)
         self._expected_margin = 0.0
+        self._expected_total = None
         self._center_rate = self.blowout_rate
         self._pace_for_progress = 1.0
         self._market_home_shift = 0.0
@@ -242,6 +293,9 @@ class SimulateGame:
         sample_minutes=None,
         target_spread=None,
         target_total=None,
+        locked_minutes=None,
+        rating_margin=None,
+        rating_baseline=None,
     ):
         """
         Simulate one matchup n times.
@@ -263,6 +317,15 @@ class SimulateGame:
         target_total: optional full-game total. None leaves the total
             unanchored. Pace is left as given; the shooting shift covers
             whatever gap remains after that pace.
+        locked_minutes: optional {player_id: minutes}. After the usual
+            minute draw, those players keep the given minutes and everyone
+            else is rescaled so the team still totals 240. None leaves the
+            draw unchanged.
+        rating_margin: optional home margin expected from team results. Without
+            a target_spread, rating_weight of its gap to the simulated mean is
+            added to that mean. Ignored when a target_spread is given.
+        rating_baseline: optional (home sheet, away sheet, pace) to measure
+            that gap on, such as the lineup before a visitor's edits.
         Returns (players, games): player-simulation and game-simulation rows.
         """
         if target_spread is not None:
@@ -274,6 +337,8 @@ class SimulateGame:
         models = (self.usage, self.scoring, self.assists, self.rebounds)
         home = _Team(_playing(home_minutes), *models, before)
         away = _Team(_playing(away_minutes), *models, before)
+        home.locked_minutes = locked_minutes or {}
+        away.locked_minutes = locked_minutes or {}
         home.is_home = True
         away.is_home = False
         home.defense_faced = self.scoring.defense(away.team_id, before)
@@ -284,8 +349,33 @@ class SimulateGame:
         self._market_away_shift = 0.0
         self._anchor_spread = target_spread is not None
         self._in_overtime = False
+        self._expected_total = target_total
         if target_spread is not None:
             self._expected_margin = -target_spread
+        elif rating_margin is not None and self.rating_weight > 0 and n > 0:
+            base = (home, away, pace)
+            if rating_baseline is not None:
+                base = (
+                    _Team(_playing(rating_baseline[0]), *models, before),
+                    _Team(_playing(rating_baseline[1]), *models, before),
+                    rating_baseline[2],
+                )
+                base[0].is_home, base[1].is_home = True, False
+                base[0].defense_faced = home.defense_faced
+                base[1].defense_faced = away.defense_faced
+            mean, total = self._free_means(
+                home, away, pace, constants, n, sample_minutes
+            )
+            base_mean = mean
+            if rating_baseline is not None:
+                base_mean, _ = self._free_means(
+                    *base, constants, RATING_BASELINE_N, sample_minutes
+                )
+            gap = _finite("rating_margin", rating_margin) - base_mean
+            self._expected_margin = mean + self.rating_weight * gap
+            target_spread = -self._expected_margin
+            if self._expected_total is None:
+                self._expected_total = total
         anchored = target_spread is not None or target_total is not None
         self._calibrate_matchup(
             home,
@@ -355,29 +445,38 @@ class SimulateGame:
         self._center_rate = self.blowout_rate
         if not skip_mean:
             self._expected_margin = 0.0
-        needs_mean = self.margin_reversion > 0 and not skip_mean
+        needs_mean = not skip_mean and (
+            self.margin_reversion > 0 or self.total_reversion > 0
+        )
         needs_rate = (
             sample_minutes is None and self.blowout_rate > 0 and not skip_rate
         )
         if n <= 0 or not (needs_mean or needs_rate):
             return
         if needs_mean:
-            saved = self.margin_reversion
-            self.margin_reversion = 0.0
-            try:
-                _, cal_rows = self._play(
-                    home, away, pace, constants, n, sample_minutes
-                )
-            finally:
-                self.margin_reversion = saved
-            cal = pd.DataFrame(cal_rows)
-            self._expected_margin = float(
-                (cal["home_pts"] - cal["away_pts"]).mean()
+            self._expected_margin, total = self._free_means(
+                home, away, pace, constants, n, sample_minutes
             )
+            if self._expected_total is None:
+                self._expected_total = total
         if needs_rate:
             self._calibrate_blowout_rate(
                 home, away, pace, constants, n, sample_minutes
             )
+
+    def _free_means(self, home, away, pace, constants, n, sample_minutes):
+        """Mean margin and total with both reversion pulls off."""
+        saved = self.margin_reversion, self.total_reversion
+        self.margin_reversion = self.total_reversion = 0.0
+        try:
+            _, rows = self._play(home, away, pace, constants, n, sample_minutes)
+        finally:
+            self.margin_reversion, self.total_reversion = saved
+        games = pd.DataFrame(rows)
+        return (
+            float((games["home_pts"] - games["away_pts"]).mean()),
+            float((games["home_pts"] + games["away_pts"]).mean()),
+        )
 
     def _calibrate_blowout_rate(
         self, home, away, pace, constants, n, sample_minutes
@@ -552,19 +651,23 @@ class SimulateGame:
         if sample_minutes is not None:
             drawn = sample_minutes(side, team.ids, team.projected, self.rng)
             team.base_minutes = np.asarray(drawn, dtype=float)
-            return team.base_minutes
+            return _apply_locked_minutes(
+                team.base_minutes, team.ids, getattr(team, "locked_minutes", None)
+            )
         drawn = self.minutes_distribution.sample(team.rotation, self.rng)
         drawn = drawn.reindex(team.ids).to_numpy(dtype=float)
         team.base_minutes = drawn
-        if not team.blowout_minutes:
-            return drawn
-        return blowout_shift(
-            drawn,
-            team.starters,
-            False,
-            cut=self.blowout_cut,
-            rate=self._center_rate,
-            caps=self._minute_caps(team),
+        if team.blowout_minutes:
+            drawn = blowout_shift(
+                drawn,
+                team.starters,
+                False,
+                cut=self.blowout_cut,
+                rate=self._center_rate,
+                caps=self._minute_caps(team),
+            )
+        return _apply_locked_minutes(
+            drawn, team.ids, getattr(team, "locked_minutes", None)
         )
 
     def _apply_game_scoring(self, home, away):
@@ -594,21 +697,32 @@ class SimulateGame:
         return trips + shots
 
     def _margin_pull(self, offense, defense):
-        """Logit shift that pulls the live margin toward the matchup mean path."""
+        """Logit shift that pulls the live score toward the matchup mean path."""
+        # The mean total already includes overtime, so its pull stops there too.
+        total_on = (
+            self.total_reversion > 0
+            and self._expected_total is not None
+            and not self._in_overtime
+        )
+        played = offense.poss + defense.poss
+        progress = min(1.0, played / max(self._pace_for_progress, 1.0))
+        pull = 0.0
+        if total_on:
+            pull = self.total_reversion * (
+                self._expected_total * progress - offense.pts - defense.pts
+            )
         if self.margin_reversion <= 0:
-            return 0.0
+            return pull
         # A market spread is a regulation margin. Overtime is a new period,
         # so do not keep pulling toward the full-game number.
         if self._anchor_spread and self._in_overtime:
-            return 0.0
+            return pull
         home_pts = offense.pts if offense.is_home else defense.pts
         away_pts = defense.pts if offense.is_home else offense.pts
-        played = offense.poss + defense.poss
-        progress = min(1.0, played / max(self._pace_for_progress, 1.0))
         target = self._expected_margin * progress
         gap = target - (home_pts - away_pts)
         signed = gap if offense.is_home else -gap
-        return self.margin_reversion * signed
+        return pull + self.margin_reversion * signed
 
     def _shift_team_rates(self, team, shift):
         if shift == 0 or team.rates is None:
@@ -622,14 +736,18 @@ class SimulateGame:
         for team in (home, away):
             if not team.blowout_minutes:
                 continue
+            shifted = blowout_shift(
+                team.base_minutes,
+                team.starters,
+                True,
+                cut=self.blowout_cut,
+                rate=self._center_rate,
+                caps=self._minute_caps(team),
+            )
+            # base_minutes is the draw before the visitor's minutes were held.
             team.set_minutes(
-                blowout_shift(
-                    team.base_minutes,
-                    team.starters,
-                    True,
-                    cut=self.blowout_cut,
-                    rate=self._center_rate,
-                    caps=self._minute_caps(team),
+                _apply_locked_minutes(
+                    shifted, team.ids, getattr(team, "locked_minutes", None)
                 )
             )
 
@@ -661,6 +779,10 @@ class SimulateGame:
         ot = 0
         blowout = False
         self._in_overtime = False
+        if self.score_time:
+            return self._game_score_time(
+                home, away, first, second, n_poss, period_seconds, pace, constants
+            )
         while True:
             end = END_SECONDS if self.end_game is not None else 0
             # Possessions are paced per 48 minutes; the final two are on a clock.
@@ -698,6 +820,57 @@ class SimulateGame:
             n_poss = max(1, int(round(self.rng.normal(pace, self.pace_sd))))
             period_seconds = OT_MINUTES * 60
 
+    def _game_score_time(
+        self, home, away, first, second, n_poss, period_seconds, pace, constants
+    ):
+        """Regulation and overtime on a clock, with lead-and-quarter effects."""
+        clock = float(period_seconds)
+        ot = 0
+        blowout = False
+        while True:
+            end = END_SECONDS if self.end_game is not None else 0
+            # n_poss is a 48-minute count. Duration stays on that scale in OT too.
+            base_dur = 2880.0 / (2.0 * max(n_poss, 1))
+            while clock > end:
+                if ot == 0:
+                    blowout = self._maybe_blowout(
+                        home,
+                        away,
+                        blowout,
+                        late_enough=late_fourth(clock),
+                    )
+                    quarter = 1 + min(3, int((period_seconds - clock) // (12 * 60)))
+                else:
+                    quarter = 4
+                for offense, defense in ((first, second), (second, first)):
+                    if clock <= end:
+                        break
+                    effect = score_time_lookup(
+                        offense.pts - defense.pts, quarter, clock
+                    )
+                    self._possession(offense, defense, score_effect=effect)
+                    clock -= base_dur * effect.pace
+            if end:
+                blowout = self._end_phase(
+                    first, second, end, home, away, blowout, ot == 0
+                )
+            if home.pts != away.pts:
+                if ot == 0:
+                    home.reg_poss = home.poss
+                    away.reg_poss = away.poss
+                return ot, blowout
+            if ot == 0:
+                home.reg_poss = home.poss
+                away.reg_poss = away.poss
+                home.start_overtime()
+                away.start_overtime()
+                self._match(home, away, constants)
+            ot += 1
+            self._in_overtime = True
+            n_poss = max(1, int(round(self.rng.normal(pace, self.pace_sd))))
+            period_seconds = OT_MINUTES * 60
+            clock = float(period_seconds)
+
     def _end_phase(self, offense, defense, seconds, home, away, blowout, regulation):
         """The last `seconds` of a period, one EndGamePolicy lookup per possession.
 
@@ -731,18 +904,22 @@ class SimulateGame:
             offense, defense = defense, offense
         return blowout
 
-    def _possession(self, offense, defense, play=None, shift=None):
+    def _possession(self, offense, defense, play=None, shift=None, score_effect=None):
         """Plays until the offense scores, turns it over, or the defense rebounds.
 
         play: "foul" opens with a two-shot trip, "three" with a three-point
         attempt. Plays after an offensive rebound are ordinary.
         shift: (two-point, three-point) logit make shift for every shot, such
         as a contested shot at the buzzer.
+        score_effect: optional lead-and-quarter pace is applied by the caller;
+        this method uses the three-point and make-rate parts.
         """
         offense.poss += 1
         while True:
             i = offense.pick(self.rng)
             r = offense.rates[i]
+            if score_effect is not None:
+                r = apply_to_rates(r, self.scoring.shots, POINTS, score_effect)
             pull = self._margin_pull(offense, defense)
             if shift is not None or pull:
                 shift2 = (shift[0] if shift is not None else 0.0) + pull

@@ -326,6 +326,62 @@ def test_project_accepts_the_gamelog_and_league_roster_already_used_in_simulator
     assert projected["lineup_status"].eq("confirmed").all()
 
 
+def test_project_can_skip_handing_out_an_absent_players_minutes_again():
+    from game_simulation_engine.minutes.rotations import Rotations
+
+    logs = _logs()
+    extra = logs.loc[logs["player_id"].eq(1)].copy()
+    extra["player_id"] = 10
+    extra["player_name"] = "Player Ten"
+    extra["min"] = 24.0
+    extra["start_position"] = ""
+    logs = pd.concat([logs, extra], ignore_index=True)
+    logs["pos"] = logs["player_id"].map(lambda pid: "C" if pid in (1, 2, 10) else "G")
+    roster = pd.DataFrame(
+        {
+            "player_id": list(range(1, 11)),
+            "team_id": [10] * 10,
+            "player_name": [
+                "Karl-Anthony Towns",
+                "Player Two",
+                "Player Three",
+                "Player Four",
+                "Player Five",
+                "Player Six",
+                "Player Seven",
+                "Player Eight",
+                "Player Nine",
+                "Player Ten",
+            ],
+        }
+    )
+    news = {
+        "starters": {
+            "karl anthony towns",
+            "player two",
+            "player three",
+            "player four",
+            "player five",
+        },
+        "out": {"player ten"},
+        "questionable": set(),
+        "confirmed": True,
+        "fetched_at": "2024-01-10T12:00:00",
+    }
+    predictions = {i: 30.0 for i in range(1, 10)}
+    predictions[10] = 24.0
+    rotation = Rotations(
+        "MIL", predictions, logs, _empty_stints(), as_of="2024-01-05", season="2024-25"
+    )
+
+    handed = rotation.project(news, roster=roster, redistribute=True)
+    skipped = rotation.project(news, roster=roster, redistribute=False)
+
+    assert handed["proj_min"].sum() == pytest.approx(240)
+    assert skipped["proj_min"].sum() == pytest.approx(240)
+    assert handed.loc[1, "model_min"] > skipped.loc[1, "model_min"]
+
+
 def test_missing_starter_is_rejected():
     from game_simulation_engine.minutes.rotations import Rotations
 

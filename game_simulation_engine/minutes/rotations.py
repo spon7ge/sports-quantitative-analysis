@@ -92,7 +92,13 @@ class Rotations:
             warnings.warn(f"Names not matched to roster: {sorted(unmatched)}")
         return players.set_index("player_id")
 
-    def project(self, news, roster=None, use_lineups=False):
+    def project(self, news, roster=None, use_lineups=False, redistribute=True):
+        """redistribute: hand out players' minutes to teammates by position.
+
+        Pass False when the predictions were made without the out players. The
+        model then already ranks teammates as if they were gone, and adding
+        their old minutes on top counts the absence twice.
+        """
         players = self.load_players(news, roster)
         size, profile = h.rotation_profile(self.team_logs, self.n_games)
 
@@ -108,13 +114,14 @@ class Rotations:
             cushion_at_window=self.cap_cushion_at_window,
             min_games=self.cap_min_games,
         ).reindex(df.index)
-        # Out minutes move to the same position before anyone is dropped.
-        df["model_min"] = h.redistribute_vacated(
-            df["model_min"],
-            self._position_groups(df.index),
-            df["out"],
-            caps=df["min_cap"],
-        )
+        if redistribute:
+            # Out minutes move to the same position before anyone is dropped.
+            df["model_min"] = h.redistribute_vacated(
+                df["model_min"],
+                self._position_groups(df.index),
+                df["out"],
+                caps=df["min_cap"],
+            )
         df = df.loc[~df["out"]].copy()
 
         recent = self.stints[self.stints["game_id"].isin(self.game_ids[: self.n_games])]

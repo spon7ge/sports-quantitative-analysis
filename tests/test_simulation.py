@@ -290,18 +290,26 @@ def test_blowout_window_is_the_last_six_minutes_of_regulation():
     assert 174 <= first_late[0] <= 178
 
 
-def test_default_margin_reversion_is_about_three_thousandths():
+def test_default_margin_reversion_is_about_six_thousandths():
     simulator, _ = _simulator()
-    assert simulator.margin_reversion == 0.003
+    assert simulator.margin_reversion == 0.006
 
 
 def test_reversion_pulls_toward_the_matchup_mean_and_keeps_that_mean():
     home, away = _six_man_rotations()
     independent, pace = _simulator(
-        margin_reversion=0.0, home_court=1.4, seed=3, box=_unequal_box()
+        margin_reversion=0.0,
+        total_reversion=0.0,
+        home_court=1.4,
+        seed=3,
+        box=_unequal_box(),
     )
     coupled, _ = _simulator(
-        margin_reversion=0.003, home_court=1.4, seed=3, box=_unequal_box()
+        margin_reversion=0.003,
+        total_reversion=0.0,
+        home_court=1.4,
+        seed=3,
+        box=_unequal_box(),
     )
 
     _, wide = independent.run(home, away, pace, n=800, before="2026-12-13")

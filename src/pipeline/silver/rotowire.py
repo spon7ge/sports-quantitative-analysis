@@ -100,18 +100,26 @@ def load_rotowire(
         }
     )
 
+def _with_line_columns(frame: pd.DataFrame) -> pd.DataFrame:
+    result = frame.copy()
+    for name in ("game_total", "team_spread", "player_team_spread"):
+        if name not in result.columns:
+            result[name] = pd.NA
+    return result
+
+
 def enrich_rotowire(
     frame: pd.DataFrame,
     rotowire: pd.DataFrame,
 ) -> pd.DataFrame:
     if frame.empty or rotowire.empty:
-        return frame.copy()
+        return _with_line_columns(frame)
 
     if not {"game_date", "matchup"}.issubset(frame.columns):
         logger.warning(
             "game_date or matchup is missing; skipping Rotowire"
         )
-        return frame.copy()
+        return _with_line_columns(frame)
 
     result = frame.copy()
     lines = rotowire.copy()

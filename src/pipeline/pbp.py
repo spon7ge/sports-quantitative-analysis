@@ -16,7 +16,12 @@ import pandas as pd
 
 from src.paths import cleaned_pbp, repo_root
 from src.pbp_cleaning import clean_pbp, restore_blank_substitutions
-from src.pipeline.bronze.play_by_play import play_by_play_path, validate_season
+from src.pipeline.bronze.play_by_play import (
+    completed_game_ids,
+    normalize_game_id,
+    play_by_play_path,
+    validate_season,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +134,67 @@ def season_gamelogs(season: str, root: str | Path | None = None) -> pd.DataFrame
     return pd.concat((pd.read_parquet(path) for path in paths), ignore_index=True)
 
 
+def _game_ids(values: pd.Series) -> set[str]:
+    return {normalize_game_id(value) for value in values.dropna().tolist()}
+
+
+def assert_pbp_ready(
+    season: str,
+    root: str | Path | None = None,
+    *,
+    data_dir: str | Path | None = None,
+) -> None:
+    """Fail unless raw and cleaned play-by-play cover the current gamelogs.
+
+    Older games the lineup cleaner skipped can stay out of events. Games on
+    the latest gamelog date cannot: those are the ones a stats refresh just
+    added, and the engine reads cleaned events for them.
+    """
+    if data_dir is not None:
+        data = Path(data_dir)
+        logs = season_gamelogs_from_data(season, data)
+    else:
+        base = Path(root) if root is not None else repo_root()
+        data = base / "data"
+        logs = season_gamelogs(season, base)
+
+    season = validate_season(season)
+    logs = logs.copy()
+    logs["game_id"] = logs["game_id"].map(normalize_game_id)
+    logs["game_date"] = pd.to_datetime(logs["game_date"])
+    log_ids = set(logs["game_id"])
+    raw_path = play_by_play_path(data / "PlayByPlay" / "raw", season)
+    raw_ids = completed_game_ids(raw_path)
+    missing_raw = sorted(log_ids - raw_ids)
+    if missing_raw:
+        raise RuntimeError(
+            "raw play-by-play is missing "
+            f"{len(missing_raw)} gamelog games, e.g. {missing_raw[:5]}"
+        )
+
+    events_path = data / "PlayByPlay" / "built" / f"s{season[-2:]}" / "events.parquet"
+    if not events_path.is_file():
+        raise RuntimeError(f"cleaned play-by-play is missing {events_path}")
+    events = pd.read_parquet(events_path, columns=["gameId"])
+    event_ids = _game_ids(events["gameId"])
+    last = logs["game_date"].max()
+    latest_ids = set(logs.loc[logs["game_date"].eq(last), "game_id"])
+    missing_latest = sorted(latest_ids - event_ids)
+    if missing_latest:
+        raise RuntimeError(
+            "cleaned play-by-play is missing latest games "
+            f"{missing_latest[:5]}"
+        )
+
+
+def season_gamelogs_from_data(season: str, data_dir: str | Path) -> pd.DataFrame:
+    folder = Path(data_dir) / "silver" / "nba" / validate_season(season)
+    paths = sorted(folder.glob("*/player_gamelogs.parquet"))
+    if not paths:
+        raise FileNotFoundError(f"no player_gamelogs.parquet under {folder}")
+    return pd.concat((pd.read_parquet(path) for path in paths), ignore_index=True)
+
+
 def run_pbp_waves(
     season: str,
     *,
@@ -143,11 +209,16 @@ def run_pbp_waves(
     if fetch:
         from src.pipeline.bronze.play_by_play import fetch_season_play_by_play
 
-        fetch_season_play_by_play(
+        fetched = fetch_season_play_by_play(
             season,
             silver_dir=base / "data" / "silver",
             output_dir=raw_dir,
         )
+        if fetched.failed:
+            raise RuntimeError(
+                "play-by-play fetch failed for "
+                f"{len(fetched.failed)} games: {list(fetched.failed)}"
+            )
 
     logs = season_gamelogs(season, base)
     cleaned = clean_fetched_pbp(
@@ -159,7 +230,9 @@ def run_pbp_waves(
     built.mkdir(parents=True, exist_ok=True)
     logs_path = built / "gamelogs.parquet"
     logs.to_parquet(logs_path, index=False)
-    return build_from_cleaned(cleaned, built, logs_path)
+    built_path = build_from_cleaned(cleaned, built, logs_path)
+    assert_pbp_ready(season, base)
+    return built_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -177,7 +250,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Wave 1: download raw play-by-play before cleaning",
     )
     args = parser.parse_args(argv)
-    run_pbp_waves(args.season, fetch=args.fetch)
+    try:
+        run_pbp_waves(args.season, fetch=args.fetch)
+    except Exception as error:
+        logger.error("play-by-play refresh failed: %s", error)
+        return 1
     return 0
 
 

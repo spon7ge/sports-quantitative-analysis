@@ -28,6 +28,46 @@ DATASETS = (
     "team_adv",
     "start_positions",
 )
+LINE_COLUMNS = ("game_total", "team_spread", "player_team_spread")
+
+
+def keep_line_columns(
+    silver: pd.DataFrame,
+    previous: pd.DataFrame | None,
+) -> pd.DataFrame:
+    """Keep closing-line columns the play-by-play build expects.
+
+    A stats rebuild without the Rotowire CSV drops these columns. Empty
+    values are filled from the previous gamelog; a freshly scraped line wins.
+    """
+    result = silver.copy()
+    for name in LINE_COLUMNS:
+        if name not in result.columns:
+            result[name] = pd.NA
+    if previous is None or previous.empty:
+        return result
+    keys = ["game_id", "player_id"]
+    if not set(keys) <= set(previous.columns) or not set(keys) <= set(result.columns):
+        return result
+
+    old = previous.loc[:, [key for key in keys if key in previous.columns]].copy()
+    for name in LINE_COLUMNS:
+        if name in previous.columns:
+            old[name] = previous[name]
+    old["game_id"] = old["game_id"].astype(str)
+    result["game_id"] = result["game_id"].astype(str)
+    old["player_id"] = pd.to_numeric(old["player_id"], errors="coerce")
+    result["player_id"] = pd.to_numeric(result["player_id"], errors="coerce")
+    merged = result.merge(old, on=keys, how="left", suffixes=("", "_prev"))
+    for name in LINE_COLUMNS:
+        previous_name = f"{name}_prev"
+        if previous_name not in merged.columns:
+            continue
+        current = merged[name]
+        merged[name] = current.where(current.notna(), merged[previous_name])
+        merged = merged.drop(columns=[previous_name])
+    return merged
+
 
 def build_silver(
     season: str,
@@ -87,6 +127,9 @@ def build_silver(
         season,
         season_type,
     )
+    if league == "nba":
+        previous = pd.read_parquet(output_path) if output_path.is_file() else None
+        silver = keep_line_columns(silver, previous)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     silver.to_parquet(output_path, index=False)
 
