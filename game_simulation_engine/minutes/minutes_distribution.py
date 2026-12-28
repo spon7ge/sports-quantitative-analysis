@@ -13,15 +13,6 @@ from game_simulation_engine.minutes.rotations_helper import scale_to_total
 ROOT = Path(__file__).resolve().parents[2]
 
 
-# Default off. Replay and live callers turn these on only after a walk-forward
-# keep decision. Scale 1.0 and bias 0.0 leave the residual draw unchanged.
-MINUTES_SPREAD_SCALE = 1.0
-STARTER_MINUTES_BIAS = 0.0
-STARTER_MINUTES_CUTOFF = 30.0
-MIN_MINUTES_CALIBRATION_GAMES = 200
-MAX_MINUTES_SPREAD_SCALE = 1.75
-
-
 class MinutesDistribution:
     """Sample regulation minutes from walk-forward model residuals."""
 
@@ -35,16 +26,12 @@ class MinutesDistribution:
         as_of,
         n_player_games,
         min_pool_size=30,
-        minutes_spread_scale=MINUTES_SPREAD_SCALE,
-        starter_minutes_bias=STARTER_MINUTES_BIAS,
     ):
         self.pools = pools
         self.pool_counts = pool_counts
         self.as_of = as_of
         self.n_player_games = n_player_games
         self.min_pool_size = min_pool_size
-        self.minutes_spread_scale = float(minutes_spread_scale)
-        self.starter_minutes_bias = float(starter_minutes_bias)
 
     @classmethod
     def from_predictions(cls, rows, min_pool_size=30):
@@ -97,8 +84,8 @@ class MinutesDistribution:
         )
         return BUCKET_NAMES[position]
 
-    def _residual_pool(self, starter, predicted_minutes):
-        """Role-bucket residual pool, with fallbacks for sparse cells."""
+    def sample_error(self, starter, predicted_minutes, rng):
+        """Draw one residual, with fallbacks for sparse role-bucket cells."""
         role = "starter" if bool(starter) else "bench"
         bucket = self.bucket(predicted_minutes)
         candidates = [
@@ -107,22 +94,12 @@ class MinutesDistribution:
             self.pools.get((role, None)),
             self.pools[(None, None)],
         ]
-        return next(
+        pool = next(
             values
             for values in candidates
             if values is not None and len(values) >= self.min_pool_size
         )
-
-    def sample_error(self, starter, predicted_minutes, rng):
-        """Draw one residual, with fallbacks for sparse role-bucket cells."""
-        pool = self._residual_pool(starter, predicted_minutes)
-        error = float(rng.choice(pool))
-        scale = float(getattr(self, "minutes_spread_scale", MINUTES_SPREAD_SCALE))
-        if scale == 1.0:
-            return error
-        # Stretch around the pool mean so widening does not invent a new bias.
-        center = float(np.mean(pool))
-        return center + scale * (error - center)
+        return float(rng.choice(pool))
 
     def sample(self, rotation, rng, script_sd=0.0):
         """Sample one bounded 240-minute regulation allocation.
@@ -149,7 +126,6 @@ class MinutesDistribution:
         if not np.isfinite(projected).all() or (projected < 0).any():
             raise ValueError("proj_min must contain finite nonnegative values")
         dressed = self._draw_dressed(rotation, rng)
-        centers = self._calibrated_projection(rotation, projected)
 
         errors = [
             self.sample_error(starter, prediction, rng)
@@ -162,7 +138,7 @@ class MinutesDistribution:
             if starter.any() and bench.any():
                 z = rng.normal(0.0, script_sd)
                 shift = np.where(starter, z, 0.0) - np.where(bench, z * starter.sum() / bench.sum(), 0.0)
-        sampled = (centers + np.asarray(errors) + shift).clip(lower=0, upper=48)
+        sampled = (projected + np.asarray(errors) + shift).clip(lower=0, upper=48)
         caps = None
         if "min_cap" in rotation.columns:
             caps = pd.to_numeric(rotation["min_cap"], errors="coerce")
@@ -207,17 +183,6 @@ class MinutesDistribution:
             table[f"p_over_{line}"] = (draws > line).mean(axis=0)
         return table
 
-    def _calibrated_projection(self, rotation, projected):
-        """Apply the 30+ starter bias. Residual buckets still use the raw projection."""
-        bias = float(getattr(self, "starter_minutes_bias", STARTER_MINUTES_BIAS))
-        if bias == 0.0:
-            return projected
-        starter = rotation["starter"].astype(bool)
-        heavy = starter & (projected >= STARTER_MINUTES_CUTOFF)
-        adjusted = projected.copy()
-        adjusted.loc[heavy] = (adjusted.loc[heavy] + bias).clip(lower=0.0)
-        return adjusted
-
     @staticmethod
     def _draw_dressed(rotation, rng):
         """True for players who play this simulation. Everyone, without play_prob."""
@@ -254,56 +219,4 @@ class MinutesDistribution:
         artifact = joblib.load(path)
         if not isinstance(artifact, cls):
             raise TypeError(f"{path} does not contain a MinutesDistribution")
-        if not hasattr(artifact, "minutes_spread_scale"):
-            artifact.minutes_spread_scale = MINUTES_SPREAD_SCALE
-        if not hasattr(artifact, "starter_minutes_bias"):
-            artifact.starter_minutes_bias = STARTER_MINUTES_BIAS
         return artifact
-
-
-def fit_minutes_calibration(
-    rows,
-    before,
-    min_player_games=MIN_MINUTES_CALIBRATION_GAMES,
-):
-    """Fit spread scale and 30+ starter bias from played games before `before`.
-
-    Scale matches residual SD to mean simulated SD. Bias is actual minus
-    predicted minutes for players projected at 30 or more. Games on or after
-    `before` are ignored. Too few prior games leaves both corrections off.
-    """
-    if min_player_games < 1:
-        raise ValueError("min_player_games must be positive")
-    required = {"date", "played", "proj_min", "pred_min", "actual_min", "sd_min"}
-    missing = required - set(rows.columns)
-    if missing:
-        raise ValueError(f"calibration rows missing columns: {sorted(missing)}")
-
-    data = rows.copy()
-    data["date"] = pd.to_datetime(data["date"])
-    prior = data[(data["date"] < pd.Timestamp(before)) & data["played"].astype(bool)]
-    n_player_games = int(len(prior))
-    fitted = {
-        "minutes_spread_scale": 1.0,
-        "starter_minutes_bias": 0.0,
-        "n_player_games": n_player_games,
-        "as_of": None if prior.empty else str(prior["date"].max().date()),
-    }
-    if n_player_games < min_player_games:
-        return fitted
-
-    residual = prior["actual_min"] - prior["pred_min"]
-    sim_sd = float(prior["sd_min"].mean())
-    resid_sd = float(residual.std(ddof=1))
-    if sim_sd > 0 and np.isfinite(resid_sd) and np.isfinite(sim_sd):
-        scale = resid_sd / sim_sd
-        fitted["minutes_spread_scale"] = float(
-            np.clip(scale, 1.0, MAX_MINUTES_SPREAD_SCALE)
-        )
-
-    stars = prior[prior["proj_min"] >= STARTER_MINUTES_CUTOFF]
-    if not stars.empty:
-        fitted["starter_minutes_bias"] = float(
-            (stars["actual_min"] - stars["pred_min"]).mean()
-        )
-    return fitted
