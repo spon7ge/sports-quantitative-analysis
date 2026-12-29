@@ -25,6 +25,25 @@ N_BUCKETS = 5
 N_BOOTSTRAP = 400
 BOOTSTRAP_SEED = 42
 TS_FTA_WEIGHT = 0.44
+MODEL_FEATURES = (
+    "form_ppm",
+    "minutes_trend",
+    "opp_pts_allowed",
+    "opp_pace",
+    "season_ppm",
+    "season_minutes",
+)
+FORBIDDEN_FEATURES = frozenset(
+    {
+        "minutes",
+        "pts",
+        "pts_per_min",
+        "fga",
+        "fg3_a",
+        "fta",
+        "usg_pct",
+    }
+)
 
 
 def load_dev_clean(path: Path | None = None) -> pd.DataFrame:
@@ -232,15 +251,45 @@ def add_lagged_features(frame: pd.DataFrame) -> pd.DataFrame:
     ).reset_index(drop=True)
 
 
+def minute_universe_mask(frame: pd.DataFrame) -> pd.Series:
+    """Players averaging 15+ minutes over their prior 10 appearances."""
+    return (frame["prior_appearances"] >= MIN_PRIOR_GAMES) & (
+        frame["prior_minutes_10"] >= UNIVERSE_MINUTES
+    )
+
+
+def apply_minute_universe(frame: pd.DataFrame) -> pd.DataFrame:
+    """Keep lagged rows that clear the shared 15-minute universe rule."""
+    featured = frame
+    if "prior_minutes_10" not in featured.columns:
+        featured = add_lagged_features(featured)
+    return featured.loc[minute_universe_mask(featured)].copy()
+
+
+def assert_model_features(features: tuple[str, ...] | list[str]) -> None:
+    leaked = FORBIDDEN_FEATURES.intersection(features)
+    if leaked:
+        raise ValueError(
+            "same-game outcomes cannot be model features: "
+            + ", ".join(sorted(leaked))
+        )
+    missing = [name for name in MODEL_FEATURES if name not in features]
+    extra = [name for name in features if name not in MODEL_FEATURES]
+    if missing or extra:
+        raise ValueError(
+            "model features must match the locked list: "
+            + ", ".join(MODEL_FEATURES)
+        )
+
+
 def analysis_frame(frame: pd.DataFrame) -> pd.DataFrame:
     """Development rows in the 15-minute prior universe, with residuals."""
     assert_dev_only(frame)
     featured = add_lagged_features(frame)
-    ready = featured.loc[
-        (featured["prior_appearances"] >= MIN_PRIOR_GAMES)
-        & (featured["prior_minutes_10"] >= UNIVERSE_MINUTES)
-        & (featured["season_prior_games"] >= MIN_SEASON_GAMES)
-        & (featured["opp_prior_games"] >= MIN_SEASON_GAMES)
+    ready = apply_minute_universe(featured)
+    ready = ready.loc[
+        (ready["season_prior_games"] >= MIN_SEASON_GAMES)
+        & (ready["opp_prior_games"] >= MIN_SEASON_GAMES)
     ].copy()
     ready["pts_residual"] = scoring_residual(ready)
     ready["min_residual"] = minutes_residual(ready)

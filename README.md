@@ -18,6 +18,7 @@ There is no website or server to deploy.
 
 - `points/01_data_check.ipynb` — pre-tip points data check
 - `points/02_eda_signals.ipynb` — lagged scoring-signal EDA
+- `points/03_cv_setup.ipynb` — walk-forward training and scoring protocol
 - `notebooks/point_models/00_points_xgboost.ipynb` — points quantile model
 - `notebooks/point_models/01_points_xgboost.ipynb` — median-rate variant
 - `notebooks/point_models/backtest.ipynb` — closing-line check of the points model
