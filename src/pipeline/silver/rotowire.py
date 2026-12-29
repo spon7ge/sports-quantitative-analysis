@@ -239,7 +239,9 @@ def _parse_tipoff_dates(
         .str.lower()
         .map(_MONTH_NUMBER)
     )
-    rolls_forward = month.between(1, 7)
+    # NBA seasons run October through September, including the 2020
+    # restart. January through September belong to the next calendar year.
+    rolls_forward = month.between(1, 9)
     calendar_year = years.where(~rolls_forward, years + 1)
 
     parsed = pd.to_datetime(

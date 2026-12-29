@@ -50,6 +50,18 @@ class ParseTipoffDatesTests(unittest.TestCase):
 
         self.assertEqual(parsed.iloc[0], pd.Timestamp("2024-02-29"))
 
+    def test_august_bubble_games_roll_into_the_next_calendar_year(self) -> None:
+        frame = pd.DataFrame(
+            {
+                "Tipoff": ["Aug 1 1:00 PM"],
+                "Season": [2019],
+            }
+        )
+
+        parsed = _parse_tipoff_dates(frame, 2019)
+
+        self.assertEqual(parsed.iloc[0], pd.Timestamp("2020-08-01"))
+
     def test_does_not_warn_about_inferred_datetime_formats(self) -> None:
         frame = pd.DataFrame(
             {
