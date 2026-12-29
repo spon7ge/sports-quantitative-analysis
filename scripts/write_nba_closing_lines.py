@@ -26,13 +26,10 @@ def _repo_root() -> Path:
 
 
 REPO = _repo_root()
-_LINE_MOVEMENT = REPO / "notebooks" / "nba" / "line_movement_analysis" / "src"
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
-if str(_LINE_MOVEMENT) not in sys.path:
-    sys.path.insert(0, str(_LINE_MOVEMENT))
 
-from line_movement.closing import (  # noqa: E402
+from src.odds.closing_lines import (  # noqa: E402
     write_closing_files,
     write_team_closing_files,
 )

@@ -13,7 +13,7 @@ import re
 from pathlib import Path
 
 import pandas as pd
-from src.models.dynamic_points_closing import select_main_points
+from src.live.main_points import select_main_points
 from src.scrapers.nba.nba_lineups import NBA_TEAM_ABBREVIATIONS
 
 _PACIFIC = "America/Los_Angeles"

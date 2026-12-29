@@ -2,21 +2,10 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
+from src.odds.closing_lines import write_closing_files
 from src.scrapers.snapshot_io import read_snapshot, write_snapshot
-
-_LINE_MOVEMENT = (
-    Path(__file__).resolve().parents[2]
-    / "notebooks"
-    / "nba"
-    / "line_movement_analysis"
-    / "src"
-)
-sys.path.insert(0, str(_LINE_MOVEMENT))
-
-from line_movement.closing import write_closing_files  # noqa: E402
 
 
 def test_closing_file_is_parquet(tmp_path: Path) -> None:

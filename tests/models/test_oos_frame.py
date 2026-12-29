@@ -10,6 +10,7 @@ from models.shared.artifacts import quantile_training_params
 from models.shared.oos import (
     HOLDOUT_WINDOW_ID,
     QUANTILE_LEVELS,
+    RATE_CAP,
     assemble_oos_predictions,
     capped_rate,
     holdout_prediction_frame,
@@ -82,9 +83,9 @@ def test_training_params_omit_quantile_alpha():
     assert params["n_estimators"] == 10
 
 
-def test_capped_rate_clips_at_six_and_rejects_zero_minutes():
+def test_capped_rate_clips_at_the_rate_cap_and_rejects_zero_minutes():
     got = capped_rate([12.0, 30.0, 0.0], [20.0, 4.0, 10.0])
-    np.testing.assert_allclose(got, [0.6, 6.0, 0.0])
+    np.testing.assert_allclose(got, [0.6, RATE_CAP, 0.0])
     with pytest.raises(ValueError, match="minutes > 0"):
         capped_rate([1.0], [0.0])
 

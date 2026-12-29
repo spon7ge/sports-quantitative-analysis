@@ -5,6 +5,7 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 from models.shared.metrics import RATE_Q50_TIERS
+from models.shared.oos import RATE_CAP
 from models.shared.splits import tukey_fences
 from points_xgb.config import RATE_TIERS
 from points_xgb.features import (
@@ -115,6 +116,6 @@ def test_assign_rate_target_caps_and_lags_within_player():
         }
     )
     rated = assign_rate_target(frame)
-    assert rated["pts_per_min"].tolist() == [0.5, 6.0]
+    assert rated["pts_per_min"].tolist() == [0.5, RATE_CAP]
     assert rated["pts_per_min_lag_1"].iloc[0] != rated["pts_per_min_lag_1"].iloc[0]
     assert rated["pts_per_min_lag_1"].iloc[1] == pytest.approx(0.5)

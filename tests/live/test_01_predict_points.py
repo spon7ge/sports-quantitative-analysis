@@ -11,7 +11,7 @@ live_points = importlib.import_module("src.live.01_predict_points")
 
 _POINTS_NOTEBOOK = (
     Path(__file__).resolve().parents[2]
-    / "notebooks/nba/points/01_points_xgboost.ipynb"
+    / "notebooks/point_models/01_points_xgboost.ipynb"
 )
 _SLATE = "2026-10-28"
 _LINEUPS = {"POR": ["Scoot Henderson", "Anfernee Simons"], "MEM": ["Ja Morant"]}

@@ -12,7 +12,7 @@ from src.live.latest_points import (
     _pacific_date,
     _points_rows,
 )
-from src.models.dynamic_points_closing import select_main_points
+from src.live.main_points import select_main_points
 from src.pipeline.silver.positions import player_name_keys
 
 _STAT_NAMES = {

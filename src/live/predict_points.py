@@ -14,7 +14,7 @@ from src.pipeline.silver.positions import player_name_keys
 from src.pipeline.silver.rotowire import normalize_team_abbreviation
 from src.scrapers.arbitrage import canonical_team
 
-# Same list as PTS_FEATURES in notebooks/nba/points/points_xgboost.ipynb.
+# Live list used by this scorer. The current points notebooks keep their own PTS_FEATURES.
 FEATURES = [
     "fga_rank_10",
     "starting",

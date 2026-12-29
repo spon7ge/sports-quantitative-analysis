@@ -9,7 +9,6 @@ slate date itself stay out of the panel.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from pathlib import Path
 
@@ -105,10 +104,12 @@ def match_player_ids(
 
 
 def load_closing_points(directory: str | Path) -> pd.DataFrame:
-    """Standard PrizePicks points lines from ``prizepicks_nba_closing_*.json``."""
+    """Standard PrizePicks points lines from ``prizepicks_nba_closing_*.parquet``."""
+    from src.scrapers.snapshot_io import read_snapshot, snapshot_paths
+
     rows: list[dict] = []
-    for path in sorted(Path(directory).glob("prizepicks_nba_closing_*.json")):
-        payload = json.loads(path.read_text())
+    for path in snapshot_paths(Path(directory), "prizepicks_nba_closing_*.json"):
+        payload = read_snapshot(path)
         slate = pd.Timestamp(payload["date"]).normalize()
         for player in payload.get("players", []):
             for line in player.get("lines", []):

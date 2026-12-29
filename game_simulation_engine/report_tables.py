@@ -1,9 +1,29 @@
 """Compact notebook views of pricing, discrepancy, and sizing results."""
 
 from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Protocol
 
 import pandas as pd
-from market_discrepancy_engine.models import DiscrepancyReport, Selection
+
+
+@dataclass(frozen=True)
+class Selection:
+    market: str
+    side: str
+    line: float | None = None
+    team: str | None = None
+    player_id: int | None = None
+    stat: str | None = None
+
+
+class DiscrepancyReport(Protocol):
+    individual_mispricing: pd.DataFrame
+    cross_market_inconsistencies: pd.DataFrame
+    correlated_opportunities: pd.DataFrame
+    sportsbook_differences: pd.DataFrame
+    price_movements: pd.DataFrame
+    skipped_quotes: pd.DataFrame
 
 _ODDS = "Odds (Decimal)"
 _TERMS = ["Player", "Market", "Side", "Line"]

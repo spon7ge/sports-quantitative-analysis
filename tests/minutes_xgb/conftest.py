@@ -6,8 +6,7 @@ from pathlib import Path
 _PKG_SRC = (
     Path(__file__).resolve().parents[2]
     / "notebooks"
-    / "nba"
-    / "minutes"
+    / "minute_models"
     / "src"
 )
 if str(_PKG_SRC) not in sys.path:

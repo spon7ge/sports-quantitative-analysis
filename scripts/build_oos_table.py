@@ -5,7 +5,7 @@ Inputs are the prediction files written by the export cells in
 keep their fold id as ``window_id``; holdout rows use the holdout sentinel.
 
 Tail sidecars stay on the pinned four-fold contract (folds 1-4), so
-window 5 is out of sample for the tails as well as the copula.
+window 5 is out of sample for the tails as well.
 
     .venv/bin/python scripts/build_oos_table.py --replace
 

@@ -14,7 +14,7 @@ from src.pipeline.silver.positions import player_name_keys
 from src.pipeline.silver.rotowire import normalize_team_abbreviation
 from src.scrapers.arbitrage import canonical_team
 
-# Same list as PTS_FEATURES in notebooks/nba/points/01_points_xgboost.ipynb.
+# Same list as PTS_FEATURES in notebooks/point_models/01_points_xgboost.ipynb.
 FEATURES = [
     # point context
     "pts_median_10",

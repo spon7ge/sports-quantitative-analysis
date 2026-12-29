@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 _PKG_SRC = (
-    Path(__file__).resolve().parents[2] / "notebooks" / "nba" / "points" / "src"
+    Path(__file__).resolve().parents[2] / "notebooks" / "point_models" / "src"
 )
 if str(_PKG_SRC) not in sys.path:
     sys.path.insert(0, str(_PKG_SRC))

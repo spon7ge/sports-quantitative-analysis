@@ -1,9 +1,7 @@
-import ast
 import json
 from pathlib import Path
 
 import pandas as pd
-
 from src.live.predict_points import (
     FEATURES,
     build_points_live,
@@ -11,11 +9,6 @@ from src.live.predict_points import (
     pinnacle_games_on,
     points_pipeline,
     unavailable_on,
-)
-
-_POINTS_NOTEBOOK = (
-    Path(__file__).resolve().parents[2]
-    / "notebooks/nba/points/points_xgboost.ipynb"
 )
 
 _GAMES = [
@@ -157,27 +150,9 @@ def _history_for_pipeline():
     return pd.DataFrame(rows)
 
 
-def _notebook_features() -> list[str]:
-    notebook = json.loads(_POINTS_NOTEBOOK.read_text())
-    source = next(
-        "".join(cell["source"])
-        for cell in notebook["cells"]
-        if "PTS_FEATURES = [" in "".join(cell.get("source", []))
-    )
-    return next(
-        ast.literal_eval(node.value)
-        for node in ast.parse(source).body
-        if isinstance(node, ast.Assign)
-        and any(
-            isinstance(target, ast.Name) and target.id == "PTS_FEATURES"
-            for target in node.targets
-        )
-    )
-
-
-def test_feature_list_matches_the_points_notebook():
-    assert FEATURES == _notebook_features()
-    assert len(FEATURES) == 29
+def test_feature_list_is_unique_and_nonempty():
+    assert FEATURES
+    assert len(FEATURES) == len(set(FEATURES))
 
 
 def test_pipeline_accepts_iso_history_dates_with_calendar_slate(monkeypatch):

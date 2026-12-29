@@ -356,6 +356,7 @@ def test_rate_stream_is_labeled_separately_from_minutes():
     assert minutes_material != material
 
 
+@pytest.mark.skipif(not OOS_PATH.is_file(), reason="OOS table is a local artifact")
 def test_saved_sidecar_is_the_preholdout_rate_fit():
     oos = pd.read_parquet(OOS_PATH)
     loaded = load_tail_sidecar(TAILS_PATH)
@@ -383,6 +384,7 @@ def test_saved_sidecar_is_the_preholdout_rate_fit():
         np.testing.assert_allclose(rebuilt.arrays[key], loaded.arrays[key])
 
 
+@pytest.mark.skipif(not OOS_PATH.is_file(), reason="OOS table is a local artifact")
 def test_saved_sidecar_matches_a_fresh_preholdout_fit():
     oos = pd.read_parquet(OOS_PATH)
     parts = []

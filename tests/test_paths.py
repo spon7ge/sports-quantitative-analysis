@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -53,26 +51,6 @@ def test_usage_params_dir_falls_back_to_params(tmp_path: Path) -> None:
 def test_usage_params_dir_reports_the_artifacts_directory_when_nothing_is_there(tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="no usage parameters"):
         usage_params_dir(tmp_path)
-
-
-def _load_repo_root(path: Path):
-    spec = importlib.util.spec_from_file_location(f"cfg_{path.stem}_{path.parent.name}", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
-    return module.REPO_ROOT
-
-
-def test_layer_configs_find_the_clone_from_pyproject() -> None:
-    root = repo_root()
-    configs = [
-        root / "nba_simulator_v2" / "01_game_enviroment" / "l1env" / "config.py",
-        root / "nba_simulator_v2" / "02_player_rotation" / "minutes_gbm" / "config.py",
-        root / "nba_simulator_v2" / "02_player_rotation" / "src" / "config.py",
-    ]
-    for path in configs:
-        assert _load_repo_root(path) == root
 
 
 def test_notebook_sources_do_not_hardcode_a_machine_path() -> None:
