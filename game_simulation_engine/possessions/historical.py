@@ -413,10 +413,16 @@ def _has_attempt_ft_or_turnover(events: list[dict]) -> bool:
     return any(_text(row["actionType"]) in {"Made Shot", "Missed Shot", "Heave", "Free Throw", "Turnover"} for row in events)
 
 
-def _counts(points: int, start_sec: float, events: list[dict], apply_late_rule: bool) -> bool:
+def _counts(
+    points: int,
+    start_sec: float,
+    events: list[dict],
+    apply_late_rule: bool,
+    late_cutoff: float = 2,
+) -> bool:
     if _technical_only(events):
         return False
-    if apply_late_rule and points == 0 and start_sec <= 2:
+    if apply_late_rule and points == 0 and start_sec <= late_cutoff:
         return False
     return True
 
@@ -812,6 +818,7 @@ def _possession_row(possession: dict, apply_late_rule: bool) -> dict:
             "ender_id": pd.NA,
             "end_type": "period end",
             "counts": _counts(0, start_sec, [], apply_late_rule),
+            "counts_3s": _counts(0, start_sec, [], apply_late_rule, late_cutoff=3),
             "counts_without_late_rule": True,
             "counts_attempt_variant": _counts_attempt_variant(start_sec, "period end", []),
             "lineup_changed": False,
@@ -880,6 +887,7 @@ def _possession_row(possession: dict, apply_late_rule: bool) -> dict:
         "ender_id": ender if ender is not None else pd.NA,
         "end_type": end_type,
         "counts": _counts(points, start_sec, events, apply_late_rule),
+        "counts_3s": _counts(points, start_sec, events, apply_late_rule, late_cutoff=3),
         "counts_without_late_rule": _counts(points, start_sec, events, False),
         "counts_attempt_variant": _counts_attempt_variant(start_sec, end_type, events),
         "lineup_changed": changed,
@@ -1182,6 +1190,7 @@ def build_qa_report(
     five = on_court.groupby("possession_id").size()
     failing_lineups = sorted(five.index[five.ne(10)].tolist())
     match = compare_team_possessions(possessions, pbpstats, "counts")
+    match_3s = compare_team_possessions(possessions, pbpstats, "counts_3s")
     match_variant = compare_team_possessions(possessions, pbpstats, "counts_attempt_variant")
     late_heave_keys = _late_heave_team_games(possessions, possession_events)
     match["by_late_heave"] = _split_match_by_late_heave(possessions, pbpstats, "counts", late_heave_keys)
@@ -1220,6 +1229,7 @@ def build_qa_report(
         "events": int(len(possession_events)),
         "pbpstats_file": str(PBPSTATS_TEAM_GAMES),
         "pbpstats_match": match,
+        "pbpstats_match_3s": match_3s,
         "pbpstats_match_attempt_variant": match_variant,
         "our_team_gap_over_2": our_gap_games,
         "points_match_share": float(sum(points) / len(points)) if points else 0.0,

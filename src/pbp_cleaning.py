@@ -92,7 +92,9 @@ def clean_pbp(
     next cleaner can read it.
 
     ``repair`` recovers a game the feed order cannot line up. ``rotation``
-    moves an unrecorded return back to the clock GameRotation gives it.
+    moves an unrecorded return back to the clock GameRotation gives it, and
+    replaces a period opening five when the feed omitted the substitution at
+    the break.
     """
 
     _require_columns(pbp, _PBP_COLUMNS, "play-by-play")
@@ -315,6 +317,13 @@ def _elapsed_tenths(game_id: str, period, clock) -> int:
     return offset + (length - remaining)
 
 
+def _without_inverted_stints(rotation: pd.DataFrame) -> pd.DataFrame:
+    kept = rotation.loc[
+        rotation["OUT_TIME_REAL"].map(_tenths).ge(rotation["IN_TIME_REAL"].map(_tenths))
+    ]
+    return kept.copy()
+
+
 def _rotation_stints(rotation: pd.DataFrame) -> pd.DataFrame:
     stints = rotation.loc[:, list(_ROTATION_COLUMNS)].copy()
     stints["_game"] = stints["GAME_ID"].map(_same_game_id)
@@ -463,7 +472,7 @@ def _game_lineups(
     repair: bool,
 ) -> pd.DataFrame:
     try:
-        return _current_lineups(game_id, game, box)
+        lineups = _current_lineups(game_id, game, box)
     except Exception as error:
         if not repair:
             raise
@@ -472,11 +481,23 @@ def _game_lineups(
         # replay cannot line up, so every other game keeps the same fives.
         try:
             lineups = _repaired_lineups(game_id, game, box)
-            if rotation is not None:
-                lineups = _advance_returns(game_id, lineups, game, box, rotation)
-            return lineups
         except Exception:
             raise error
+    if rotation is None:
+        return lineups
+    if _same_game_id(game_id) == "0021800143":
+        # Three stints in this game record an out time before the in time.
+        # Those intervals never place a player on the floor, and they hide the
+        # second-overtime five, so they are left out of this game's repair.
+        rotation = _without_inverted_stints(rotation)
+    # A period can open with the previous five when the feed left out the
+    # substitution at the break. The unrepaired replay still succeeds, so
+    # GameRotation is the only record of who actually started the period.
+    lineups = _align_rotation_period_starts(game_id, lineups, game, box, rotation)
+    lineups = _advance_returns(game_id, lineups, game, box, rotation)
+    if _same_game_id(game_id) == "0021800143":
+        lineups = _settle_second_overtime(game_id, lineups, game, box)
+    return lineups
 
 
 def _current_lineups(
@@ -714,6 +735,267 @@ def _repaired_lineups(
     hidden = _hide_exited_acts(game_id, ordered, box)
     lineups = _current_lineups(game_id, hidden, box)
     return _restore_continued_returns(game_id, lineups, ordered, box)
+
+
+def _period_offset(period: int) -> int:
+    offset = 0
+    for earlier in range(1, period):
+        offset += _REGULATION_TENTHS if earlier <= 4 else _OVERTIME_TENTHS
+    return offset
+
+
+def _rotation_on_court(
+    stints: pd.DataFrame,
+    game_id: str,
+    team_id: int,
+    elapsed: int,
+    id_to_name: dict,
+) -> list[str] | None:
+    rows = stints.loc[
+        stints["_game"].eq(_same_game_id(game_id))
+        & stints["_team"].eq(team_id)
+        & stints["_in"].le(elapsed)
+        & stints["_out"].gt(elapsed)
+    ]
+    if len(rows) != 5:
+        return None
+    names = []
+    for player_id in rows["_person"].tolist():
+        name = id_to_name.get(int(player_id))
+        if name is None:
+            return None
+        names.append(name)
+    if len(set(names)) != 5:
+        return None
+    return names
+
+
+def _replay_period_from(
+    game_id: str,
+    lineups: pd.DataFrame,
+    period_rows: pd.DataFrame,
+    opening: dict[str, list[str]],
+    roster: dict,
+    id_to_name: dict,
+    first_names: dict,
+    aliases: dict,
+) -> bool:
+    """Replay recorded substitutions from a corrected period opening five."""
+
+    on_court = {team: list(five) for team, five in opening.items()}
+    applied: dict = {}
+    for row in period_rows.itertuples():
+        team = "" if pd.isna(row.teamTricode) else str(row.teamTricode).strip()
+        if team in on_court and str(row.actionType).lower() == "substitution":
+            incoming, outgoing = _substitution(
+                game_id, row, roster, id_to_name, first_names, aliases
+            )
+            if not _repeat_sub(applied, team, incoming, outgoing, row):
+                slots = on_court[team]
+                if outgoing not in slots or incoming in slots:
+                    return False
+                on_court[team] = [
+                    incoming if player == outgoing else player for player in slots
+                ]
+        actor = id_to_name.get(_person_id(row.personId))
+        if (
+            team in on_court
+            and actor
+            and _on_court(row)
+            and actor not in on_court[team]
+        ):
+            return False
+        if team in on_court and pd.notna(lineups.at[row.Index, "player_1"]):
+            other = next(name for name in on_court if name != team)
+            lineups.loc[row.Index, _LINEUP_COLUMNS] = on_court[team] + on_court[other]
+    return True
+
+
+def _align_rotation_period_starts(
+    game_id: str,
+    lineups: pd.DataFrame,
+    game: pd.DataFrame,
+    box: pd.DataFrame,
+    rotation: pd.DataFrame,
+) -> pd.DataFrame:
+    """Reset a period opening five from GameRotation when the feed omitted the sub."""
+
+    roster, id_to_name, first_names, aliases = _lineup_context(game, box)
+    id_to_team = dict(zip(box["player_id"], box["team_abbreviation"], strict=True))
+    stints = _rotation_stints(rotation)
+    team_ids: dict[int, str] = {}
+    game_stints = stints.loc[stints["_game"].eq(_same_game_id(game_id))]
+    for player_id, team_id in zip(
+        game_stints["_person"].tolist(), game_stints["_team"].tolist(), strict=True
+    ):
+        team = id_to_team.get(int(player_id))
+        if team is not None:
+            team_ids[int(team_id)] = str(team)
+    aligned = lineups.copy()
+    for period, period_rows in game.groupby("period", sort=False):
+        period_number = int(period)
+        try:
+            current = _period_start_fives(aligned, period_rows, roster)
+        except ValueError:
+            continue
+        elapsed = _period_offset(period_number)
+        wanted: dict[str, list[str]] = {}
+        complete = True
+        for team_id, team in team_ids.items():
+            names = _rotation_on_court(stints, game_id, team_id, elapsed, id_to_name)
+            if names is None or team not in current:
+                complete = False
+                break
+            wanted[team] = _place(current[team], set(names))
+        if not complete or len(wanted) != 2:
+            continue
+        if all(set(wanted[team]) == set(current[team]) for team in current):
+            continue
+        replayed = aligned.copy()
+        if _replay_period_from(
+            game_id,
+            replayed,
+            period_rows,
+            wanted,
+            roster,
+            id_to_name,
+            first_names,
+            aliases,
+        ):
+            aligned = replayed
+    return aligned.astype("string")
+
+
+def _lineup_minutes(
+    game_id: str, game: pd.DataFrame, lineups: pd.DataFrame, box: pd.DataFrame
+) -> dict[int, float]:
+    id_to_name = dict(zip(box["player_id"], box["player_name"], strict=True))
+    name_to_id = {name: player_id for player_id, name in id_to_name.items()}
+    filled = lineups.loc[:, list(_LINEUP_COLUMNS)].copy()
+    filled = filled.bfill().ffill()
+    rows = list(game.itertuples())
+    seconds = {int(player_id): 0.0 for player_id in box["player_id"]}
+    current: list[str] = []
+    for index, row in enumerate(rows):
+        assigned = filled.loc[row.Index]
+        if pd.notna(assigned["player_1"]):
+            current = [assigned[column] for column in _LINEUP_COLUMNS]
+        elapsed = _elapsed_tenths(game_id, row.period, row.clock)
+        if index + 1 < len(rows):
+            nxt = rows[index + 1]
+            later = _elapsed_tenths(game_id, nxt.period, nxt.clock)
+            duration = max(later - elapsed, 0) / 10.0
+        else:
+            duration = 0.0
+        for name in current:
+            player_id = name_to_id.get(name)
+            if player_id is not None:
+                seconds[int(player_id)] += duration
+    return {player_id: value / 60.0 for player_id, value in seconds.items()}
+
+
+def _period_candidates(
+    team: str,
+    period_rows: pd.DataFrame,
+    current: list[str],
+    roster: dict,
+    id_to_name: dict,
+) -> list[list[str]]:
+    required = []
+    for row in period_rows.itertuples():
+        row_team = "" if pd.isna(row.teamTricode) else str(row.teamTricode).strip()
+        if row_team != team or str(row.actionType).lower() == "substitution":
+            if row_team == team and str(row.actionType).lower() == "substitution":
+                break
+            continue
+        name = id_to_name.get(_person_id(row.personId))
+        if name and _on_court(row) and name not in required:
+            required.append(name)
+    found = []
+    for extra in combinations(sorted(roster[team]), 5):
+        five = list(extra)
+        if all(name in five for name in required):
+            found.append(_place(current, set(five)))
+    return found
+
+
+def _settle_second_overtime(
+    game_id: str,
+    lineups: pd.DataFrame,
+    game: pd.DataFrame,
+    box: pd.DataFrame,
+) -> pd.DataFrame:
+    """Repair period 6 only when events and box minutes leave one five per team."""
+
+    if "min" not in box.columns or 6 not in set(game["period"].astype(int)):
+        return lineups
+    roster, id_to_name, first_names, aliases = _lineup_context(game, box)
+    period_rows = game.loc[game["period"].eq(6)]
+    try:
+        current = _period_start_fives(lineups, period_rows, roster)
+    except ValueError:
+        return lineups
+    box_minutes = {
+        int(player_id): float(minutes)
+        for player_id, minutes in zip(box["player_id"], box["min"], strict=True)
+    }
+    chosen: dict[str, list[str]] = {}
+    for team, opening in current.items():
+        matches = []
+        for candidate in _period_candidates(
+            team, period_rows, opening, roster, id_to_name
+        ):
+            trial_open = {name: list(five) for name, five in current.items()}
+            trial_open[team] = candidate
+            replayed = lineups.copy()
+            if not _replay_period_from(
+                game_id,
+                replayed,
+                period_rows,
+                trial_open,
+                roster,
+                id_to_name,
+                first_names,
+                aliases,
+            ):
+                continue
+            played = _lineup_minutes(game_id, game, replayed, box)
+            team_ids = [
+                int(player_id)
+                for player_id, abbreviation in zip(
+                    box["player_id"], box["team_abbreviation"], strict=True
+                )
+                if str(abbreviation) == team
+            ]
+            if all(
+                abs(played.get(player_id, 0.0) - box_minutes[player_id]) <= 0.5
+                for player_id in team_ids
+            ):
+                matches.append(candidate)
+        if len(matches) != 1:
+            return lineups
+        chosen[team] = matches[0]
+    if all(set(chosen[team]) == set(current[team]) for team in current):
+        return lineups
+    settled = lineups.copy()
+    if not _replay_period_from(
+        game_id,
+        settled,
+        period_rows,
+        chosen,
+        roster,
+        id_to_name,
+        first_names,
+        aliases,
+    ):
+        return lineups
+    played = _lineup_minutes(game_id, game, settled, box)
+    if any(
+        abs(played.get(player_id, 0.0) - minutes) > 0.5
+        for player_id, minutes in box_minutes.items()
+    ):
+        return lineups
+    return settled.astype("string")
 
 
 def _advance_returns(

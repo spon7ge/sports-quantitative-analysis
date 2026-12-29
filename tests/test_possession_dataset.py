@@ -463,6 +463,22 @@ def test_late_scoreless_miss_from_0022600020_does_not_count() -> None:
     late = possessions.loc[possessions["offense_team_id"].eq(HOME_TEAM) & possessions["points"].eq(0)].iloc[0]
     assert float(late["start_sec_left"]) == 1.6
     assert bool(late["counts"]) is False
+    assert bool(late["counts_3s"]) is False
+
+
+def test_scoreless_start_between_two_and_three_seconds_counts_only_under_the_current_rule() -> None:
+    rows = [
+        _event(1, "period", sub_type="start"),
+        _event(2, "Made Shot", player_id=21, side="v", team_id=AWAY_TEAM, pts=2, score_v=2, clock="PT00M02.50S", sec_left=2.5),
+        _event(3, "Missed Shot", sub_type="Jump Shot", player_id=11, side="h", team_id=HOME_TEAM, clock="PT00M00.40S", sec_left=0.4),
+        _event(4, "Rebound", player_id=25, side="v", team_id=AWAY_TEAM, reb_type="def", clock="PT00M00.40S", sec_left=0.4),
+        _event(5, "period", sub_type="end", clock="PT00M00.00S", sec_left=0),
+    ]
+    possessions, _events, _players = _tables(rows)
+    late = possessions.loc[possessions["offense_team_id"].eq(HOME_TEAM) & possessions["points"].eq(0)].iloc[0]
+    assert float(late["start_sec_left"]) == 2.5
+    assert bool(late["counts"]) is True
+    assert bool(late["counts_3s"]) is False
 
 
 def test_late_made_free_throw_still_counts() -> None:
