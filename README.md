@@ -21,6 +21,7 @@ There is no website or server to deploy.
 - `points/03_cv_setup.ipynb` — walk-forward training and scoring protocol
 - `points/04_baselines.ipynb` — unfitted points baselines to beat
 - `points/05_linear.ipynb` — linear minutes, rate, and points models
+- `points/05b_starters.ipynb` — starter information for minutes and points
 - `notebooks/point_models/00_points_xgboost.ipynb` — points quantile model
 - `notebooks/point_models/01_points_xgboost.ipynb` — median-rate variant
 - `notebooks/point_models/backtest.ipynb` — closing-line check of the points model

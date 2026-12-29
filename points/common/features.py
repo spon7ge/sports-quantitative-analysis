@@ -53,6 +53,25 @@ RATE_FEATURES = (
 DIRECT_POINTS_FEATURES = tuple(
     dict.fromkeys((*MINUTES_FEATURES, *RATE_FEATURES))
 )
+STARTER_CONTROL_FEATURES = (
+    "season_minutes",
+    "minutes_last5_mean",
+    "minutes_last_game",
+    "rest_days",
+    "is_home",
+    "abs_closing_spread",
+)
+STARTER_PAST_FEATURES = (
+    *STARTER_CONTROL_FEATURES,
+    "started_last_game",
+    "start_share_last5",
+    "season_start_share",
+)
+STARTER_TONIGHT_FEATURES = (
+    *STARTER_PAST_FEATURES,
+    "started_tonight",
+    "tonight_start_x_new",
+)
 FORBIDDEN_FEATURES = frozenset(
     {
         "minutes",
@@ -310,6 +329,69 @@ def add_linear_features(frame: pd.DataFrame) -> pd.DataFrame:
         spread = pd.Series(np.nan, index=result.index)
     result["abs_closing_spread"] = spread.abs()
     return result
+
+
+def started_from_position(start_position: pd.Series) -> pd.Series:
+    """A started game has a non-empty start_position after stripping blanks."""
+    text = start_position.astype("string").fillna("").str.strip()
+    return text.ne("").astype(float)
+
+
+def add_starter_features(frame: pd.DataFrame) -> pd.DataFrame:
+    """Add lagged start history and tonight's box-score starter stand-in.
+
+    Past starts use earlier appearances only. Tonight's starter is the
+    box-score start_position, not a timestamped lineup feed. Call this
+    on the full appearance log so last-5 and season shares see games
+    that the modeling universe later drops. Rows stay.
+    """
+    result = frame.copy()
+    if "minutes_last_game" not in result.columns:
+        result = add_linear_features(result)
+    if "start_position" not in result.columns:
+        raise ValueError("start_position is required for starter features")
+    result["game_date"] = pd.to_datetime(result["game_date"])
+    started = started_from_position(result["start_position"])
+    result["started_tonight"] = started
+    ordered = result.sort_values(["player_id", "game_date", "game_id"])
+    started_ordered = started_from_position(ordered["start_position"])
+    player_keys = [ordered["player_id"]]
+    season_keys = [ordered["player_id"], ordered["season_year"]]
+    last_game = started_ordered.groupby(ordered["player_id"], sort=False).shift(1)
+    last5 = _group_rolling(
+        last_game,
+        player_keys,
+        RECENT_GAMES,
+        "mean",
+    )
+    season_share = _group_expanding(
+        started_ordered.groupby(
+            [ordered["player_id"], ordered["season_year"]],
+            sort=False,
+        ).shift(1),
+        season_keys,
+        "mean",
+    )
+    result["started_last_game"] = last_game.reindex(result.index)
+    result["start_share_last5"] = last5.reindex(result.index)
+    result["season_start_share"] = season_share.reindex(result.index)
+    result["tonight_start_x_new"] = result["started_tonight"] * (
+        1.0 - result["start_share_last5"]
+    )
+    return result
+
+
+def start_change_group(frame: pd.DataFrame) -> pd.Series:
+    """Label new starters and newly benched players from tonight and last game."""
+    tonight = pd.to_numeric(frame["started_tonight"], errors="coerce")
+    last = pd.to_numeric(frame["started_last_game"], errors="coerce")
+    group = pd.Series(pd.NA, index=frame.index, dtype="string")
+    known = tonight.notna() & last.notna()
+    group = group.mask(known & tonight.eq(1.0) & last.eq(0.0), "new_starter")
+    group = group.mask(known & tonight.eq(0.0) & last.eq(1.0), "newly_benched")
+    group = group.mask(known & tonight.eq(1.0) & last.eq(1.0), "kept_start")
+    group = group.mask(known & tonight.eq(0.0) & last.eq(0.0), "kept_bench")
+    return group
 
 
 def minute_universe_mask(frame: pd.DataFrame) -> pd.Series:
