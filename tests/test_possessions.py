@@ -265,11 +265,58 @@ def test_backtest_rejects_too_few_scored_games():
 def test_notebooks_fit_pace_on_true_possessions():
     """Gamelog PACE is about 3 per 48 above the possessions SimulateGame plays."""
     root = Path(__file__).resolve().parents[1] / "game_simulation_engine"
+    sources = {}
     for name in ("main.ipynb", "slate.ipynb"):
         cells = json.loads((root / name).read_text())["cells"]
-        source = "\n".join(
+        sources[name] = "\n".join(
             "".join(cell.get("source", []))
             for cell in cells
             if cell["cell_type"] == "code"
         )
-        assert "team_games=built_season_file(" in source, name
+    assert "team_games=team_games_from_possessions(" in sources["main.ipynb"]
+    assert "team_games=built_season_file(" not in sources["main.ipynb"]
+    assert "team_games=built_season_file(" in sources["slate.ipynb"]
+
+
+def test_team_games_from_possessions_counts_true_possessions(tmp_path):
+    from game_simulation_engine.possessions.historical import team_games_from_possessions
+
+    season = "2026-27"
+    possessions_dir = tmp_path / "data" / "PlayByPlay" / "possessions" / "s27"
+    events_dir = tmp_path / "data" / "PlayByPlay" / "built" / "s27"
+    possessions_dir.mkdir(parents=True)
+    events_dir.mkdir(parents=True)
+
+    pd.DataFrame(
+        {
+            "game_id": ["0022600001", "0022600001", "0022600001", "0022600001"],
+            "offense_team_id": [1610612748, 1610612758, 1610612748, None],
+            "counts": [True, True, False, True],
+        }
+    ).to_parquet(possessions_dir / "possessions.parquet", index=False)
+    pd.DataFrame(
+        {
+            "gameId": ["0022600001", "0022600001"],
+            "period": [1, 5],
+            "home_team_id": [1610612748, 1610612748],
+            "away_team_id": [1610612758, 1610612758],
+        }
+    ).to_parquet(events_dir / "events.parquet", index=False)
+
+    table = team_games_from_possessions(season, root=tmp_path)
+
+    assert list(table.columns) == [
+        "gameId",
+        "side",
+        "poss",
+        "periods",
+        "home_team_id",
+        "away_team_id",
+    ]
+    home = table.loc[table["side"].eq("h")].iloc[0]
+    away = table.loc[table["side"].eq("v")].iloc[0]
+    assert home["poss"] == 1
+    assert away["poss"] == 1
+    assert home["periods"] == 5
+    assert home["home_team_id"] == 1610612748
+    assert away["away_team_id"] == 1610612758

@@ -81,6 +81,85 @@ def possessions_dir(season: str, root: Path | None = None) -> Path:
     return base / "data" / "PlayByPlay" / "possessions" / f"s{season[-2:]}"
 
 
+def team_games_from_possessions(season: str, root: Path | None = None) -> pd.DataFrame:
+    """Team-game counts from possessions with counts=true.
+
+    Home, away, and periods come from built events, because the possession
+    table does not store them. Counted possessions with unknown offense are
+    left out of the team totals. The table matches Possessions team_games:
+    gameId, side, poss, periods, home_team_id, away_team_id.
+    """
+    folder = possessions_dir(season, root)
+    possessions_path = folder / "possessions.parquet"
+    if not possessions_path.is_file():
+        raise FileNotFoundError(f"possession tables are missing: {possessions_path}")
+    events = load_season_events(season, root)
+    possessions = pd.read_parquet(possessions_path)
+    _require_columns(possessions, ("game_id", "offense_team_id", "counts"), "possessions")
+    _require_columns(events, ("gameId", "period", "home_team_id", "away_team_id"), "events")
+
+    counted = possessions.loc[possessions["counts"].eq(True)].copy()
+    counted = counted.loc[counted["offense_team_id"].notna()].copy()
+    counted["game_id"] = counted["game_id"].map(_game_id)
+    counted["offense_team_id"] = counted["offense_team_id"].astype("int64")
+    counts = (
+        counted.groupby(["game_id", "offense_team_id"], as_index=False)
+        .size()
+        .rename(columns={"size": "poss"})
+    )
+
+    events = events.copy()
+    events["gameId"] = events["gameId"].map(_game_id)
+    meta = events.groupby("gameId", as_index=False).agg(
+        periods=("period", "max"),
+        home_team_id=("home_team_id", "first"),
+        away_team_id=("away_team_id", "first"),
+    )
+    meta["home_team_id"] = meta["home_team_id"].astype("int64")
+    meta["away_team_id"] = meta["away_team_id"].astype("int64")
+    meta["periods"] = meta["periods"].astype("int64")
+
+    rows = []
+    missing_sides = []
+    for game in meta.itertuples(index=False):
+        home_poss = counts.loc[
+            counts["game_id"].eq(game.gameId) & counts["offense_team_id"].eq(game.home_team_id),
+            "poss",
+        ]
+        away_poss = counts.loc[
+            counts["game_id"].eq(game.gameId) & counts["offense_team_id"].eq(game.away_team_id),
+            "poss",
+        ]
+        if home_poss.empty or away_poss.empty:
+            missing_sides.append(game.gameId)
+            continue
+        rows.append(
+            {
+                "gameId": game.gameId,
+                "side": "h",
+                "poss": int(home_poss.iloc[0]),
+                "periods": int(game.periods),
+                "home_team_id": int(game.home_team_id),
+                "away_team_id": int(game.away_team_id),
+            }
+        )
+        rows.append(
+            {
+                "gameId": game.gameId,
+                "side": "v",
+                "poss": int(away_poss.iloc[0]),
+                "periods": int(game.periods),
+                "home_team_id": int(game.home_team_id),
+                "away_team_id": int(game.away_team_id),
+            }
+        )
+    if missing_sides:
+        raise ValueError(f"counted possessions missing a team side: {missing_sides[:8]}")
+    if not rows:
+        raise ValueError(f"no team-game possession counts for {season}")
+    return pd.DataFrame(rows)
+
+
 def _require_columns(frame: pd.DataFrame, columns: tuple[str, ...], label: str) -> None:
     missing = [column for column in columns if column not in frame.columns]
     if missing:
