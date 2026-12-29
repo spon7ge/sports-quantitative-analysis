@@ -58,8 +58,10 @@ RETAINED_FOULS = {
     "Clear Path",
     "Defense 3 Second",
     "Transition Take",
+    "Personal Take",
     "Away From Play",
 }
+AND_ONE_WINDOW = 5.0
 TECHNICAL_FOULS = {
     "Technical",
     "Double Technical",
@@ -263,25 +265,27 @@ def _last_foul_subtype(events: list[dict], index: int) -> str:
 
 def _and_one(events: list[dict], index: int) -> bool:
     shot = events[index]
-    shooter = _int(shot["player_id"])
-    clock = _text(shot["clock"])
-    saw_shooting = False
+    team_id = _event_team(shot)
+    start_sec = float(shot["sec_left"]) if not pd.isna(shot["sec_left"]) else 0.0
+    if team_id <= 0:
+        return False
     for cursor in range(index + 1, len(events)):
         row = events[cursor]
         action = _text(row["actionType"])
-        if action in SEQUENCE_SKIP:
+        if action in SEQUENCE_SKIP or action in {"Foul", "Violation"}:
             continue
-        if action == "Foul" and _text(row["subType"]) == "Shooting":
-            saw_shooting = True
+        sec_left = float(row["sec_left"]) if not pd.isna(row["sec_left"]) else start_sec
+        if start_sec - sec_left > AND_ONE_WINDOW:
+            return False
+        if _retained_free_throw(events, cursor):
             continue
         if action == "Free Throw":
-            return (
-                saw_shooting
-                and _text(row["subType"]) == "Free Throw 1 of 1"
-                and _int(row["player_id"]) == shooter
-                and _text(row["clock"]) == clock
-            )
-        return False
+            return _text(row["subType"]) == "Free Throw 1 of 1" and _event_team(row) == team_id
+        other = _event_team(row)
+        if other > 0 and other != team_id:
+            return False
+        if action in {"Made Shot", "Missed Shot", "Heave", "Turnover", "Rebound", "Free Throw"}:
+            return False
     return False
 
 
@@ -300,14 +304,20 @@ def _later_free_throw(events: list[dict], index: int) -> bool:
 
 
 def _retain_after_ft(events: list[dict], index: int) -> bool:
+    return _retained_free_throw(events, index)
+
+
+def _retained_free_throw(events: list[dict], index: int) -> bool:
     row = events[index]
+    if _text(row["actionType"]) != "Free Throw":
+        return False
     if _is_technical_ft(row):
         return True
     foul = _last_foul_subtype(events, index)
-    if foul in RETAINED_FOULS or foul in TECHNICAL_FOULS or "Flagrant" in foul:
+    if foul in RETAINED_FOULS or foul in TECHNICAL_FOULS or "Flagrant" in foul or "Take" in foul:
         return True
     sub_type = _text(row["subType"])
-    return "Flagrant" in sub_type or "Clear Path" in sub_type
+    return "Flagrant" in sub_type or "Technical" in sub_type or "Clear Path" in sub_type
 
 
 def _start_type(previous_end: str | None, previous_steal: bool, opening: list[dict]) -> str:
@@ -331,8 +341,10 @@ def _first_player(events: list[dict]) -> int | None:
 
 
 def _offense_team(events: list[dict]) -> int:
-    for row in events:
+    for index, row in enumerate(events):
         action = _text(row["actionType"])
+        if action == "Free Throw" and _retained_free_throw(events, index):
+            continue
         if action in {"Made Shot", "Missed Shot", "Free Throw", "Turnover", "Heave"}:
             team_id = _event_team(row)
             if team_id > 0:
@@ -351,6 +363,24 @@ def _offense_team(events: list[dict]) -> int:
                         if team_id > 0:
                             return team_id
     return 0
+
+
+def _retained_foul(row: dict) -> bool:
+    if _text(row["actionType"]) != "Foul":
+        return False
+    sub_type = _text(row["subType"])
+    return (
+        sub_type in RETAINED_FOULS
+        or sub_type in TECHNICAL_FOULS
+        or "Flagrant" in sub_type
+        or "Take" in sub_type
+        or "Technical" in sub_type
+    )
+
+
+def _waits_for_live_play(events: list[dict], index: int) -> bool:
+    row = events[index]
+    return _retained_foul(row) or _retained_free_throw(events, index)
 
 
 def _ender_id(events: list[dict], end_type: str) -> int | None:
@@ -386,9 +416,22 @@ def _has_attempt_ft_or_turnover(events: list[dict]) -> bool:
 def _counts(points: int, start_sec: float, events: list[dict], apply_late_rule: bool) -> bool:
     if _technical_only(events):
         return False
-    if apply_late_rule and points == 0 and start_sec <= 2 and not _has_attempt_ft_or_turnover(events):
+    if apply_late_rule and points == 0 and start_sec <= 2:
         return False
     return True
+
+
+def _foul_only(events: list[dict]) -> bool:
+    live = [
+        _text(row["actionType"])
+        for row in events
+        if _text(row["actionType"]) not in ADMIN_ACTIONS | COMPANION_ACTIONS | {"Jump Ball"}
+    ]
+    return bool(live) and all(action in {"Foul", "Violation"} for action in live)
+
+
+def _has_heave(events: list[dict]) -> bool:
+    return any(_text(row["actionType"]) == "Heave" for row in events)
 
 
 def _counts_attempt_variant(start_sec: float, end_type: str, events: list[dict]) -> bool:
@@ -442,11 +485,65 @@ def _holder_after(possession: dict) -> int:
     return 0
 
 
-def _close_seconds(possession: dict) -> float:
+_CLOCK_SKIP = {"period", "Instant Replay", "Substitution", "Timeout"}
+_END_ACTION = {
+    "made shot": "Made Shot",
+    "turnover": "Turnover",
+    "defensive rebound": "Rebound",
+    "final free throw": "Free Throw",
+}
+
+
+def _period_length(period: int) -> float:
+    return 300.0 if period > 4 else 720.0
+
+
+def _period_clock(period: int) -> str:
+    return "PT05M00.00S" if period > 4 else "PT12M00.00S"
+
+
+def _ending_event(possession: dict) -> dict | None:
+    wanted = _END_ACTION.get(possession.get("end_type") or "")
+    last = None
     for row in reversed(possession["events"]):
-        if _text(row["actionType"]) != "period" and not pd.isna(row["sec_left"]):
-            return float(row["sec_left"])
+        action = _text(row["actionType"])
+        if action in _CLOCK_SKIP:
+            continue
+        if last is None:
+            last = row
+        if wanted is None:
+            if action in {"Made Shot", "Missed Shot", "Heave", "Turnover", "Rebound", "Free Throw"}:
+                return row
+            continue
+        if action == wanted:
+            return row
+    return last
+
+
+def _close_seconds(possession: dict) -> float:
+    row = _ending_event(possession)
+    if row is not None and not pd.isna(row["sec_left"]):
+        return float(row["sec_left"])
+    if possession.get("hold_seconds") is not None:
+        return float(possession["hold_seconds"])
     return 0.0
+
+
+def _clock_at_close(possession: dict) -> str:
+    row = _ending_event(possession)
+    if row is not None:
+        return _text(row["clock"])
+    if possession.get("hold_clock"):
+        return str(possession["hold_clock"])
+    return ""
+
+
+def _period_of(possession: dict) -> int:
+    for row in reversed(possession["events"]):
+        return _int(row["period"])
+    if possession.get("hold_row") is not None:
+        return _int(possession["hold_row"]["period"])
+    return 0
 
 
 def segment_game(events: pd.DataFrame) -> list[dict]:
@@ -459,10 +556,13 @@ def segment_game(events: pd.DataFrame) -> list[dict]:
     game_id = _game_id(rows[0]["gameId"])
     possessions: list[dict] = []
     current: dict | None = None
-    parked: dict | None = None
     pending: list[dict] = []
     previous_end: str | None = None
     previous_steal = False
+    previous_offense = 0
+    previous_close_sec: float | None = None
+    previous_close_clock: str | None = None
+    previous_close_period: int | None = None
     score_h = 0
     score_v = 0
     number = 0
@@ -496,6 +596,10 @@ def segment_game(events: pd.DataFrame) -> list[dict]:
         )
         possession["previous_end"] = previous_end
         possession["previous_steal"] = previous_steal
+        possession["prev_offense"] = previous_offense
+        possession["prev_close_sec"] = previous_close_sec
+        possession["prev_close_clock"] = previous_close_clock
+        possession["prev_close_period"] = previous_close_period
         possession["events"].extend(pending)
         pending.clear()
         current = possession
@@ -513,6 +617,12 @@ def segment_game(events: pd.DataFrame) -> list[dict]:
                 _close(current, "period end")
                 previous_end = "period end"
                 previous_steal = False
+                offense = _offense_team(current["events"]) or previous_offense
+                if offense > 0:
+                    previous_offense = offense
+                previous_close_sec = _close_seconds(current)
+                previous_close_clock = _clock_at_close(current)
+                previous_close_period = _period_of(current)
             if current is not None and pending:
                 kept = []
                 new_period = _int(row["period"])
@@ -527,37 +637,6 @@ def segment_game(events: pd.DataFrame) -> list[dict]:
             score_h = incoming_h
             score_v = incoming_v
             continue
-
-        technical_event = _is_technical_foul(row) or _is_technical_ft(row)
-        if parked is not None and current is not None and _technical_only(current["events"] + [row]):
-            technical_event = True
-        if (
-            parked is not None
-            and current is not None
-            and not technical_event
-            and action not in ADMIN_ACTIONS | COMPANION_ACTIONS | {"Violation", "Rebound"}
-        ):
-            _close(current, "final free throw")
-            current = parked
-            parked = None
-        elif (
-            current is not None
-            and not current["closed"]
-            and not _technical_only(current["events"])
-            and technical_event
-        ):
-            parked = current
-            current = None
-            open_possession([])
-        elif (
-            current is not None
-            and not current["closed"]
-            and _technical_only(current["events"])
-            and action not in ADMIN_ACTIONS | COMPANION_ACTIONS | {"Foul", "Free Throw", "Rebound", "Violation"}
-        ):
-            _close(current, "final free throw")
-            previous_end = "dead ball"
-            previous_steal = False
 
         if _int(row["actionId"]) in premature_rebounds:
             if current is not None and not current["closed"]:
@@ -574,6 +653,7 @@ def segment_game(events: pd.DataFrame) -> list[dict]:
             current is not None
             and not current["closed"]
             and action in LIVE_OFFENSE_ACTIONS
+            and not _retained_free_throw(rows, index)
         ):
             offense = _offense_team(current["events"])
             team_id = _event_team(row)
@@ -581,6 +661,10 @@ def segment_game(events: pd.DataFrame) -> list[dict]:
                 _close(current, _infer_end(current["events"]))
                 previous_end = current["end_type"]
                 previous_steal = bool(current["steal"])
+                previous_offense = offense
+                previous_close_sec = _close_seconds(current)
+                previous_close_clock = _clock_at_close(current)
+                previous_close_period = _period_of(current)
 
         reb_type = effective_reb_type(row) if action == "Rebound" else ""
 
@@ -591,28 +675,49 @@ def segment_game(events: pd.DataFrame) -> list[dict]:
                     pending.clear()
                     current["events"].append(row)
                     holder = _holder_after(current)
+                    offense = _offense_team(current["events"]) or int(current.get("hold_team_id") or 0) or previous_offense
+                    if holder <= 0 and offense > 0:
+                        holder = _other_team(row, offense)
                     seconds = _close_seconds(current)
-                    if holder > 0 and seconds > 0 and current["end_type"] != "period end" and not current.get("hold_team_id"):
+                    merge_heave = _has_heave(current["events"]) and holder in {0, offense}
+                    if merge_heave and current["end_type"] != "period end":
+                        _close(current, "period end")
+                        previous_end = "period end"
+                        previous_steal = False
+                        previous_offense = offense
+                        previous_close_sec = seconds
+                        previous_close_clock = _clock_at_close(current)
+                        previous_close_period = _int(row["period"])
+                    elif (
+                        holder > 0
+                        and seconds > 0
+                        and current["end_type"] != "period end"
+                        and not current.get("hold_team_id")
+                    ):
                         previous_end = current["end_type"]
                         previous_steal = bool(current["steal"])
+                        previous_offense = offense
+                        previous_close_sec = seconds
+                        previous_close_clock = _clock_at_close(current)
+                        previous_close_period = _int(row["period"])
                         open_possession([])
                         current["hold_team_id"] = holder
                         current["hold_row"] = row
                         current["hold_seconds"] = seconds
-                        current["hold_clock"] = _text(row["clock"])
-                        for event in reversed(possessions[-2]["events"]):
-                            if _text(event["actionType"]) != "period":
-                                current["hold_clock"] = _text(event["clock"])
-                                break
+                        current["hold_clock"] = previous_close_clock or _text(row["clock"])
                         _close(current, "period end")
                         previous_end = "period end"
                         previous_steal = False
+                        previous_offense = holder
+                        previous_close_sec = 0.0
+                        previous_close_clock = _text(row["clock"])
+                        previous_close_period = _int(row["period"])
                 else:
                     pending.append(row)
                 score_h = incoming_h
                 score_v = incoming_v
                 continue
-            if _is_admin(row) or action in COMPANION_ACTIONS:
+            if _is_admin(row) or action in COMPANION_ACTIONS or _waits_for_live_play(rows, index):
                 pending.append(row)
                 score_h = incoming_h
                 score_v = incoming_v
@@ -648,6 +753,12 @@ def segment_game(events: pd.DataFrame) -> list[dict]:
         if current is not None and current["closed"]:
             previous_end = current["end_type"]
             previous_steal = bool(current["steal"])
+            offense = _offense_team(current["events"]) or int(current.get("hold_team_id") or 0)
+            if offense > 0:
+                previous_offense = offense
+            previous_close_sec = _close_seconds(current)
+            previous_close_clock = _clock_at_close(current)
+            previous_close_period = _period_of(current)
 
         score_h = incoming_h
         score_v = incoming_v
@@ -669,10 +780,19 @@ def _possession_row(possession: dict, apply_late_rule: bool) -> dict:
         start_ids = _lineup(anchor)
         missing, inconsistent = _lineup_flags(start_ids)
         offense = int(possession["hold_team_id"])
+        if offense <= 0 and int(possession.get("prev_offense") or 0) > 0:
+            offense = _other_team(anchor, int(possession["prev_offense"]))
         home_team = _int(anchor["home_team_id"])
         away_team = _int(anchor["away_team_id"])
         defense = away_team if offense == home_team else home_team if offense == away_team else 0
         start_sec = float(possession["hold_seconds"])
+        start_clock = str(possession["hold_clock"])
+        if (
+            possession.get("prev_close_sec") is not None
+            and possession.get("prev_close_period") == _int(anchor["period"])
+        ):
+            start_sec = float(possession["prev_close_sec"])
+            start_clock = str(possession.get("prev_close_clock") or start_clock)
         record = {
             "game_id": possession["game_id"],
             "possession_id": possession["possession_id"],
@@ -680,7 +800,7 @@ def _possession_row(possession: dict, apply_late_rule: bool) -> dict:
             "period": _int(anchor["period"]),
             "offense_team_id": offense,
             "defense_team_id": defense if defense > 0 else pd.NA,
-            "start_clock": possession["hold_clock"],
+            "start_clock": start_clock,
             "end_clock": _text(anchor["clock"]),
             "start_sec_left": start_sec,
             "score_before_home": possession["score_before_home"],
@@ -712,21 +832,31 @@ def _possession_row(possession: dict, apply_late_rule: bool) -> dict:
     offense = _offense_team(events)
     home_team = _int(first["home_team_id"])
     away_team = _int(first["away_team_id"])
+    if offense <= 0 and int(possession.get("prev_offense") or 0) > 0:
+        offense = _other_team(first, int(possession["prev_offense"]))
     defense = 0
     if offense == home_team:
         defense = away_team
     elif offense == away_team:
         defense = home_team
     points = int(sum(_int(row["pts"]) for row in events))
-    start_sec = float(first["sec_left"]) if not pd.isna(first["sec_left"]) else 0.0
-    initiator = _first_player(events)
-    end_type = possession["end_type"] or "period end"
-    ender = _ender_id(events, end_type)
     period = _int(first["period"])
     for row in events:
         if _text(row["actionType"]) != "period":
             period = _int(row["period"])
             break
+    if (
+        possession.get("prev_close_sec") is not None
+        and possession.get("prev_close_period") == period
+    ):
+        start_sec = float(possession["prev_close_sec"])
+        start_clock = str(possession.get("prev_close_clock") or _period_clock(period))
+    else:
+        start_sec = _period_length(period)
+        start_clock = _period_clock(period)
+    initiator = _first_player(events)
+    end_type = possession["end_type"] or "period end"
+    ender = _ender_id(events, end_type)
     record = {
         "game_id": possession["game_id"],
         "possession_id": possession["possession_id"],
@@ -734,7 +864,7 @@ def _possession_row(possession: dict, apply_late_rule: bool) -> dict:
         "period": period,
         "offense_team_id": offense if offense > 0 else pd.NA,
         "defense_team_id": defense if defense > 0 else pd.NA,
-        "start_clock": _text(first["clock"]),
+        "start_clock": start_clock,
         "end_clock": _text(last["clock"]),
         "start_sec_left": start_sec,
         "score_before_home": possession["score_before_home"],
@@ -1030,10 +1160,11 @@ def build_qa_report(
     points = []
     failing_scores = []
     for row in scores.itertuples(index=False):
-        game_poss = possessions.loc[possessions["game_id"].eq(row.game_id)]
-        home_pts = int(game_poss.loc[game_poss["offense_team_id"].eq(row.home_team_id), "points"].sum())
-        away_pts = int(game_poss.loc[game_poss["offense_team_id"].eq(row.away_team_id), "points"].sum())
-        unknown_pts = int(game_poss.loc[game_poss["offense_team_id"].isna(), "points"].sum())
+        game_events = possession_events.loc[possession_events["game_id"].eq(row.game_id)]
+        home_pts = int(game_events.loc[game_events["team_id"].eq(row.home_team_id), "pts"].sum())
+        away_pts = int(game_events.loc[game_events["team_id"].eq(row.away_team_id), "pts"].sum())
+        scored = game_events.loc[game_events["pts"].ne(0)]
+        unknown_pts = int(scored.loc[scored["team_id"].isna(), "pts"].sum())
         ok = home_pts == row.score_h and away_pts == row.score_v and unknown_pts == 0
         points.append(ok)
         if not ok:

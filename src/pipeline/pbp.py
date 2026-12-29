@@ -29,9 +29,9 @@ logger = logging.getLogger(__name__)
 def _blank_substitution_games(pbp: pd.DataFrame) -> list[str]:
     if "actionType" not in pbp.columns or "description" not in pbp.columns:
         return []
-    blank = pbp["actionType"].astype(str).str.lower().eq("substitution") & pbp["description"].map(
-        lambda value: pd.isna(value) or not str(value).strip()
-    )
+    blank = pbp["actionType"].astype(str).str.lower().eq("substitution") & pbp[
+        "description"
+    ].map(lambda value: pd.isna(value) or not str(value).strip())
     if not blank.any():
         return []
     return sorted(pbp.loc[blank, "gameId"].astype(str).unique())
@@ -46,6 +46,7 @@ def fetch_rotations(game_ids: list[str]) -> pd.DataFrame:
 
     frames = []
     for game_id in game_ids:
+
         def request(game_id: str = game_id) -> pd.DataFrame:
             endpoint = gamerotation.GameRotation(game_id=game_id, timeout=60)
             return pd.concat(
@@ -77,7 +78,9 @@ def clean_fetched_pbp(
     pbp = pd.read_parquet(raw)
     blanks = _blank_substitution_games(pbp)
     if blanks and rotation is None:
-        logger.info("Fetching rotation for %d games with blank substitutions", len(blanks))
+        logger.info(
+            "Fetching rotation for %d games with blank substitutions", len(blanks)
+        )
         rotation = fetch_rotations(blanks)
     if rotation is not None and blanks:
         pbp = restore_blank_substitutions(pbp, box, rotation)
@@ -88,11 +91,33 @@ def clean_fetched_pbp(
     frames = []
     failed: list[tuple[str, str]] = []
     for game_id, game in pbp.groupby("gameId", sort=False):
+        game_box = box[box["game_id"].eq(game_id)]
         try:
-            frames.append(clean_pbp(game, box[box["game_id"].eq(game_id)]))
+            frames.append(clean_pbp(game, game_box, repair=False))
+            continue
         except Exception as error:
-            failed.append((str(game_id), str(error)))
-            logger.warning("lineup cleaner skipped %s: %s", game_id, error)
+            first_error = error
+        try:
+            repaired = clean_pbp(game, game_box)
+        except Exception:
+            failed.append((str(game_id), str(first_error)))
+            logger.warning("lineup cleaner skipped %s: %s", game_id, first_error)
+            continue
+        game_rotation = _rotation_for_game(rotation, str(game_id))
+        if game_rotation is None:
+            try:
+                game_rotation = fetch_rotations([str(game_id)])
+            except Exception as rotation_error:
+                logger.warning(
+                    "rotation fetch failed for %s: %s", game_id, rotation_error
+                )
+        if game_rotation is None:
+            frames.append(repaired)
+            continue
+        try:
+            frames.append(clean_pbp(game, game_box, rotation=game_rotation))
+        except Exception:
+            frames.append(repaired)
     if not frames:
         raise RuntimeError("lineup cleaner produced no games")
     cleaned = pd.concat(frames, ignore_index=True)
@@ -127,11 +152,31 @@ def build_from_cleaned(
 def season_gamelogs(season: str, root: str | Path | None = None) -> pd.DataFrame:
     """Box scores for every season type, the roster wave 2 and wave 3 share."""
 
-    folder = (Path(root) if root is not None else repo_root()) / "data" / "silver" / "nba" / validate_season(season)
+    folder = (
+        (Path(root) if root is not None else repo_root())
+        / "data"
+        / "silver"
+        / "nba"
+        / validate_season(season)
+    )
     paths = sorted(folder.glob("*/player_gamelogs.parquet"))
     if not paths:
         raise FileNotFoundError(f"no player_gamelogs.parquet under {folder}")
     return pd.concat((pd.read_parquet(path) for path in paths), ignore_index=True)
+
+
+def _rotation_for_game(
+    rotation: pd.DataFrame | None, game_id: str
+) -> pd.DataFrame | None:
+    """Rows for this game, or None when the frame is missing or for other games."""
+
+    if rotation is None or rotation.empty or "GAME_ID" not in rotation.columns:
+        return None
+    wanted = normalize_game_id(game_id)
+    matched = rotation.loc[rotation["GAME_ID"].map(normalize_game_id).eq(wanted)]
+    if matched.empty:
+        return None
+    return matched
 
 
 def _game_ids(values: pd.Series) -> set[str]:
@@ -182,8 +227,7 @@ def assert_pbp_ready(
     missing_latest = sorted(latest_ids - event_ids)
     if missing_latest:
         raise RuntimeError(
-            "cleaned play-by-play is missing latest games "
-            f"{missing_latest[:5]}"
+            f"cleaned play-by-play is missing latest games {missing_latest[:5]}"
         )
 
 
