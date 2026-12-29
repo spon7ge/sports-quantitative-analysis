@@ -33,6 +33,26 @@ MODEL_FEATURES = (
     "season_ppm",
     "season_minutes",
 )
+MINUTES_FEATURES = (
+    "season_minutes",
+    "minutes_last5_mean",
+    "minutes_last_game",
+    "minutes_trend",
+    "rest_days",
+    "is_home",
+    "abs_closing_spread",
+)
+RATE_FEATURES = (
+    "season_ppm",
+    "last5_ppm",
+    "form_ppm",
+    "opp_pts_allowed",
+    "opp_pace",
+    "is_home",
+)
+DIRECT_POINTS_FEATURES = tuple(
+    dict.fromkeys((*MINUTES_FEATURES, *RATE_FEATURES))
+)
 FORBIDDEN_FEATURES = frozenset(
     {
         "minutes",
@@ -260,6 +280,36 @@ def add_lagged_features(frame: pd.DataFrame) -> pd.DataFrame:
     return result.sort_values(
         ["game_date", "game_id", "team_id", "player_id"]
     ).reset_index(drop=True)
+
+
+def add_linear_features(frame: pd.DataFrame) -> pd.DataFrame:
+    """Add last-game minutes and absolute closing spread. Keep every row.
+
+    Last-game minutes use the player's previous appearance only. Closing
+    spread is a pregame field. Missing spreads stay missing so a later
+    fold can fill them from training rows.
+    """
+    result = frame.copy()
+    needed = {
+        "minutes_last5_mean",
+        "last5_ppm",
+        "rest_days",
+        "season_ppm",
+        "season_minutes",
+    }
+    if not needed.issubset(result.columns):
+        result = add_lagged_features(result)
+    result["game_date"] = pd.to_datetime(result["game_date"])
+    result["minutes"] = pd.to_numeric(result["minutes"], errors="coerce")
+    ordered = result.sort_values(["player_id", "game_date", "game_id"])
+    last_game = ordered.groupby("player_id", sort=False)["minutes"].shift(1)
+    result["minutes_last_game"] = last_game.reindex(result.index)
+    if "player_team_spread" in result.columns:
+        spread = pd.to_numeric(result["player_team_spread"], errors="coerce")
+    else:
+        spread = pd.Series(np.nan, index=result.index)
+    result["abs_closing_spread"] = spread.abs()
+    return result
 
 
 def minute_universe_mask(frame: pd.DataFrame) -> pd.Series:
