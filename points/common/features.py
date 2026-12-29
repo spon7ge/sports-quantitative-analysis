@@ -183,6 +183,17 @@ def add_lagged_features(frame: pd.DataFrame) -> pd.DataFrame:
         )
 
     result["minutes_last5_mean"] = result["minutes_last5"] / RECENT_GAMES
+    result["pts_mean_10"] = _group_rolling(
+        _prior_shift(result, "pts", ["player_id"]),
+        player_keys,
+        MIN_PRIOR_GAMES,
+        "mean",
+    )
+    result["season_pts_mean"] = _group_expanding(
+        _prior_shift(result, "pts", ["player_id", "season_year"]),
+        season_keys,
+        "mean",
+    )
     result["prior_minutes_10"] = _group_rolling(
         _prior_shift(result, "minutes", ["player_id"]),
         player_keys,

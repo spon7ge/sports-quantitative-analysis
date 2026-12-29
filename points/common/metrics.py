@@ -154,3 +154,32 @@ def save_runs_table(frame: pd.DataFrame, path: Path) -> Path:
         raise ValueError("runs table missing columns: " + ", ".join(missing))
     frame.loc[:, list(RUNS_COLUMNS)].to_csv(path, index=False)
     return path
+
+
+RUN_KEY = (
+    "model",
+    "fold_id",
+    "test_season",
+    "split",
+    "slice_type",
+    "slice_value",
+    "baseline_model",
+)
+
+
+def upsert_runs(existing: pd.DataFrame, incoming: pd.DataFrame) -> pd.DataFrame:
+    """Replace rows with the same model, fold, and slice. Keep other runs."""
+    left = existing.copy() if not existing.empty else empty_runs_table()
+    right = incoming.copy()
+    for frame in (left, right):
+        missing = [column for column in RUNS_COLUMNS if column not in frame.columns]
+        if missing:
+            raise ValueError("runs table missing columns: " + ", ".join(missing))
+        frame["baseline_model"] = frame["baseline_model"].fillna("").astype(str)
+    if left.empty:
+        return right.loc[:, list(RUNS_COLUMNS)].reset_index(drop=True)
+    left_key = left.loc[:, list(RUN_KEY)].astype(str).agg("|".join, axis=1)
+    right_key = set(right.loc[:, list(RUN_KEY)].astype(str).agg("|".join, axis=1))
+    kept = left.loc[~left_key.isin(right_key)]
+    combined = pd.concat([kept, right], ignore_index=True)
+    return combined.loc[:, list(RUNS_COLUMNS)].reset_index(drop=True)
