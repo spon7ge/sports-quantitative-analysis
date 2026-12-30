@@ -1,0 +1,57 @@
+{
+  "model": "08_minutes_x_05d_ols_rate_starter_only",
+  "probability": "empirical",
+  "tonight_features": "start_position_only",
+  "final_train_seasons": [
+    "2018-19",
+    "2019-20",
+    "2020-21",
+    "2021-22",
+    "2022-23",
+    "2023-24",
+    "2024-25",
+    "2025-26"
+  ],
+  "residual_seasons": [
+    "2021-22",
+    "2022-23",
+    "2023-24",
+    "2024-25"
+  ],
+  "holdout_season": "2026-27",
+  "minutes_params": {
+    "val_season": "2025-26",
+    "max_depth": 5,
+    "learning_rate": 0.05,
+    "min_child_weight": 5.0,
+    "n_estimators": 270,
+    "early_stop_fit_seasons": [
+      "2018-19",
+      "2019-20",
+      "2020-21",
+      "2021-22",
+      "2022-23",
+      "2023-24",
+      "2024-25"
+    ]
+  },
+  "seed": 42,
+  "bootstraps": 2000,
+  "main_threshold": 0.03,
+  "thresholds": [
+    0.0,
+    0.03,
+    0.05,
+    0.08
+  ],
+  "leakage": {
+    "target_game_id": "0022600461",
+    "target_player_id": 1643813,
+    "feature_count": 62,
+    "own_box_mutation_unchanged": true,
+    "teammate_minutes_mutation_unchanged": true,
+    "later_game_season_ppm_unchanged": true
+  },
+  "train_rows": 149515,
+  "holdout_model_rows": 7683
+}

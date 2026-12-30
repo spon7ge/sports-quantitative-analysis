@@ -1,0 +1,71 @@
+{
+  "minutes_mae": 4.384300653571936,
+  "points_mae": 4.844549133733208,
+  "proxy_log_loss": 0.6498206492053855,
+  "proxy_brier": 0.2292775013086113,
+  "proxy_n": 58094,
+  "residual_n": 77850,
+  "old_minutes_mae": 4.357,
+  "old_points_mae": 4.827,
+  "old_proxy_log_loss": 0.648,
+  "minutes_params": [
+    {
+      "val_season": "2020-21",
+      "max_depth": 4,
+      "learning_rate": 0.05,
+      "min_child_weight": 5.0,
+      "n_estimators": 178,
+      "val_mae": 4.3629917177868585,
+      "early_stop_fit_seasons": [
+        "2018-19",
+        "2019-20"
+      ],
+      "fold_id": "2021-22"
+    },
+    {
+      "val_season": "2021-22",
+      "max_depth": 4,
+      "learning_rate": 0.05,
+      "min_child_weight": 1.0,
+      "n_estimators": 178,
+      "val_mae": 4.430795538745172,
+      "early_stop_fit_seasons": [
+        "2018-19",
+        "2019-20",
+        "2020-21"
+      ],
+      "fold_id": "2022-23"
+    },
+    {
+      "val_season": "2022-23",
+      "max_depth": 5,
+      "learning_rate": 0.1,
+      "min_child_weight": 1.0,
+      "n_estimators": 93,
+      "val_mae": 4.410377448324352,
+      "early_stop_fit_seasons": [
+        "2018-19",
+        "2019-20",
+        "2020-21",
+        "2021-22"
+      ],
+      "fold_id": "2023-24"
+    },
+    {
+      "val_season": "2023-24",
+      "max_depth": 5,
+      "learning_rate": 0.05,
+      "min_child_weight": 5.0,
+      "n_estimators": 165,
+      "val_mae": 4.40429473862422,
+      "early_stop_fit_seasons": [
+        "2018-19",
+        "2019-20",
+        "2020-21",
+        "2021-22",
+        "2022-23"
+      ],
+      "fold_id": "2024-25"
+    }
+  ]
+}
