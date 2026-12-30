@@ -24,6 +24,9 @@ from zoneinfo import ZoneInfo
 PACIFIC = ZoneInfo("America/Los_Angeles")
 # One 15-minute fetch, plus the late polls observed in this archive (about 21 minutes).
 MAX_GAP = timedelta(minutes=22)
+# A start that moves by less than this is a revision of the same game. A larger
+# move is the player's next game. Games a day apart start at least 17 hours apart.
+SAME_GAME_START = timedelta(hours=12)
 
 
 def _snapshot_name(prefix: str, *, props: bool) -> re.Pattern[str]:
@@ -182,15 +185,41 @@ class ClosingBoards:
     skipped_blank_lines: int
 
 
-def _listing_key(line: ListedLine, *, split_starts: bool) -> str:
-    """Separate two games for one player listed in the same snapshot.
+def _game_keys(
+    player: str,
+    starts: set[datetime],
+    games: list[datetime],
+) -> dict[datetime, str]:
+    """Map each start listed for ``player`` in one snapshot to a game key.
 
-    A start time that changes on a later snapshot is a revision of the same
-    game. Splitting on that revision records two closes.
+    ``games`` holds the latest start seen for each of the player's games and is
+    updated in place. A start that moves on a later snapshot is a revision of
+    the same game. Two starts in one snapshot are always two games.
     """
-    if line.starts_at is None or not split_starts:
-        return line.player
-    return f"{line.player}\x1f{line.starts_at.isoformat()}"
+    keys: dict[datetime, str] = {}
+    taken: set[int] = set()
+    for exact in (True, False):
+        for start in sorted(starts):
+            if start in keys:
+                continue
+            open_games = [
+                (abs(start - known), number)
+                for number, known in enumerate(games)
+                if number not in taken
+            ]
+            if not open_games:
+                continue
+            distance, number = min(open_games)
+            if distance > (timedelta(0) if exact else SAME_GAME_START):
+                continue
+            games[number] = start
+            taken.add(number)
+            keys[start] = f"{player}\x1f{number}"
+    for start in sorted(starts - set(keys)):
+        games.append(start)
+        taken.add(len(games) - 1)
+        keys[start] = f"{player}\x1f{len(games) - 1}"
+    return keys
 
 
 def _include_pre_start(
@@ -267,19 +296,25 @@ def closing_boards(
 
     presence: dict[str, list[int]] = defaultdict(list)
     lines_at: dict[tuple[str, int], list[ListedLine]] = defaultdict(list)
+    games_by_player: dict[str, list[datetime]] = defaultdict(list)
     skipped = 0
     for index, snap in enumerate(ordered):
         starts_by_player: dict[str, set[datetime]] = defaultdict(set)
         for line in snap.lines:
             if line.player.strip() and line.starts_at is not None:
                 starts_by_player[line.player].add(line.starts_at)
+        game_keys = {
+            player: _game_keys(player, starts, games_by_player[player])
+            for player, starts in starts_by_player.items()
+        }
         for line in snap.lines:
             if not line.player.strip():
                 skipped += 1
                 continue
-            identity = _listing_key(
-                line,
-                split_starts=len(starts_by_player[line.player]) > 1,
+            identity = (
+                line.player
+                if line.starts_at is None
+                else game_keys[line.player][line.starts_at]
             )
             indexes = presence[identity]
             if not indexes or indexes[-1] != index:
