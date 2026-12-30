@@ -348,6 +348,90 @@ def test_shifted_rates_move_twos_and_threes_on_the_logit_scale():
     assert rates["rim_pct"] == 0.5
 
 
+def test_one_of_one_counts_as_an_and_one_only_after_the_same_player_make():
+    events = pd.DataFrame(
+        {
+            "gameId": ["g1"] * 6,
+            "player_id": [7, 7, 7, 8, 7, 7],
+            "period": [1, 1, 1, 1, 1, 1],
+            "clock": [
+                "PT10M00.00S",
+                "PT10M00.00S",
+                "PT10M00.00S",
+                "PT09M00.00S",
+                "PT09M00.00S",
+                "PT08M00.00S",
+            ],
+            "actionType": [
+                "Made Shot",
+                "Foul",
+                "Free Throw",
+                "Made Shot",
+                "Free Throw",
+                "Free Throw",
+            ],
+            "subType": [
+                "Layup",
+                "Shooting",
+                "Free Throw 1 of 1",
+                "Jump Shot",
+                "Free Throw 1 of 1",
+                "Free Throw 1 of 1",
+            ],
+            "shotArea": ["Restricted Area", pd.NA, pd.NA, "center 3", pd.NA, pd.NA],
+        }
+    )
+
+    counts = pbp_scoring_counts(events).set_index("player_id")
+
+    assert counts.loc[7, "and1"] == 1
+    assert counts.loc[7, "fgm"] == 1
+
+
+def test_one_of_one_after_a_turnover_is_not_an_and_one():
+    events = pd.DataFrame(
+        {
+            "gameId": ["g1", "g1"],
+            "player_id": [8, 7],
+            "period": [1, 1],
+            "clock": ["PT10M00.00S", "PT09M58.00S"],
+            "actionType": ["Turnover", "Free Throw"],
+            "subType": ["Lost Ball", "Free Throw 1 of 1"],
+            "shotArea": [pd.NA, pd.NA],
+        }
+    )
+
+    counts = pbp_scoring_counts(events).set_index("player_id")
+
+    assert counts.loc[7, "and1"] == 0
+
+
+def test_opening_night_falls_back_to_last_season_rates():
+    current_box = pd.DataFrame(
+        [_line("g2", "2026-10-22", 7, fgm=8, fga=10, fg3_m=2, fg3_a=4, ftm=2, fta=2, tov=1)]
+    )
+    prior_box = pd.DataFrame(
+        [_line("g1", "2026-04-01", 7, fgm=2, fga=10, fg3_m=0, fg3_a=4, ftm=1, fta=2, tov=3)]
+    )
+    current_events = _zone_events("g2", 7, made=8, attempts=10)
+    prior_events = _zone_events("g1", 7, made=2, attempts=10, turnovers=3)
+    scoring = Scoring(
+        current_box,
+        current_events,
+        prior_box=prior_box,
+        prior_pbp=prior_events,
+    )
+
+    opening = scoring.player_rates(before="2026-10-22")
+    later = scoring.player_rates(before="2026-10-23")
+    prior = Scoring(prior_box, prior_events).player_rates(before="2026-10-22")
+
+    assert opening.loc[7, "rim_pct"] == pytest.approx(prior.loc[7, "rim_pct"])
+    assert opening.loc[7, "tov"] == pytest.approx(prior.loc[7, "tov"])
+    assert later.loc[7, "rim_pct"] != pytest.approx(opening.loc[7, "rim_pct"])
+    assert scoring.defense_events is False
+
+
 def test_free_throw_trip_scores_makes_and_ends_on_the_last_shot():
     scoring = Scoring(_teammates(), team_shock_sd=0)
     rng = np.random.default_rng(0)
@@ -421,6 +505,41 @@ def _teammates():
             _line("g1", "2026-12-01", 2, **shared),
         ]
     )
+
+
+def _zone_events(game_id, player_id, made, attempts, turnovers=0):
+    rows = []
+    for i in range(attempts):
+        rows.append(
+            {
+                "gameId": game_id,
+                "player_id": player_id,
+                "team_id": 10,
+                "home_team_id": 10,
+                "away_team_id": 20,
+                "period": 1,
+                "clock": "PT10M00.00S",
+                "actionType": "Made Shot" if i < made else "Missed Shot",
+                "subType": "Layup",
+                "shotArea": "Restricted Area",
+            }
+        )
+    for _ in range(turnovers):
+        rows.append(
+            {
+                "gameId": game_id,
+                "player_id": player_id,
+                "team_id": 10,
+                "home_team_id": 10,
+                "away_team_id": 20,
+                "period": 1,
+                "clock": "PT09M00.00S",
+                "actionType": "Turnover",
+                "subType": "Lost Ball",
+                "shotArea": pd.NA,
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 def _line(game_id, game_date, player_id, **counts):

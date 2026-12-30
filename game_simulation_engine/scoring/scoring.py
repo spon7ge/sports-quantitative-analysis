@@ -71,7 +71,17 @@ TEAM_SHOOTING_SHOCK_SD = 0.0
 
 _BOX_COLUMNS = ["game_id", "game_date", "player_id", "min", "fgm", "fga", "fg3_m", "fg3_a", "ftm", "fta", "tov"]
 _TEAM_COLUMNS = ["team_id", "home_team_id", "away_team_id"]
-_EVENT_COLUMNS = ["gameId", "player_id", "actionType", "subType", "shotArea", *_TEAM_COLUMNS]
+_EVENT_COLUMNS = [
+    "gameId",
+    "player_id",
+    "actionType",
+    "subType",
+    "shotArea",
+    "period",
+    "clock",
+    *_TEAM_COLUMNS,
+]
+_SPECIAL_FT = "Technical|Flagrant|Clear Path"
 _DEFENSE_COLUMNS = [c for z in ZONE_SHOTS for c in (z, f"{z}_m")]
 _EVENT_DEFENSE_COLUMNS = ["tov", "ft_trip", "plays"]
 _COUNT_COLUMNS = ["tov", "ft_trip", "trip3", "and1", "fgm", *[c for z in ZONE_SHOTS for c in (z, f"{z}_m")]]
@@ -116,19 +126,22 @@ def pbp_scoring_counts(pbp):
     rows["_player_id"] = played.loc[rows.index].astype(int)
 
     sub = rows["subType"].fillna("")
-    ft = (rows["actionType"] == "Free Throw") & ~sub.str.contains("Technical|Flagrant|Clear Path", case=False)
+    ft = (rows["actionType"] == "Free Throw") & ~sub.str.contains(_SPECIAL_FT, case=False)
     zone = rows["shotArea"].map(ZONES)
     shot = rows["actionType"].isin(["Made Shot", "Missed Shot"])
     unknown = shot & zone.isna()
     if unknown.any():
         warnings.warn(f"{unknown.sum()} shots with unmapped shotArea dropped, e.g. {list(rows.loc[unknown, 'shotArea'].unique()[:5])}")
     made = shot & zone.notna() & (rows["actionType"] == "Made Shot")
+    and1 = ft & sub.str.contains("1 of 1")
+    if and1.any():
+        and1 = and1 & _and_one_mask(rows)
 
     flags = pd.DataFrame({
         "tov": rows["actionType"] == "Turnover",
         "ft_trip": ft & sub.str.contains(r"1 of [23]"),
         "trip3": ft & sub.str.contains("1 of 3"),
-        "and1": ft & sub.str.contains("1 of 1"),
+        "and1": and1,
         "fgm": made,
     })
     for z in ZONE_SHOTS:
@@ -175,9 +188,7 @@ def pbp_defense_event_counts(pbp):
     action = pbp["actionType"]
     shot = action.isin(["Made Shot", "Missed Shot"])
     tov = action.eq("Turnover")
-    ft = (action == "Free Throw") & ~sub.str.contains(
-        "Technical|Flagrant|Clear Path", case=False
-    )
+    ft = (action == "Free Throw") & ~sub.str.contains(_SPECIAL_FT, case=False)
     trip = ft & sub.str.contains(r"1 of [23]")
     rows = pbp.loc[shot | tov | trip]
     if rows.empty:
@@ -244,6 +255,37 @@ def fit_defense_priors(counts):
         spread = (made / attempts).var() - noise
         priors[z] = league * (1 - league) / spread if spread > 0 else np.inf
     return pd.Series(priors)
+
+
+def _and_one_mask(rows):
+    """True on a 1-of-1 row when that player made a shot at the same clock."""
+    if "period" not in rows.columns or "clock" not in rows.columns:
+        warnings.warn(
+            "play-by-play has no period/clock; 1 of 1 free throws are not counted as and-ones"
+        )
+        return pd.Series(False, index=rows.index)
+    makes = rows["actionType"].eq("Made Shot")
+    make_keys = set(
+        zip(
+            rows.loc[makes, "gameId"].astype(str),
+            rows.loc[makes, "_player_id"],
+            rows.loc[makes, "period"],
+            rows.loc[makes, "clock"],
+        )
+    )
+    keys = zip(
+        rows["gameId"].astype(str),
+        rows["_player_id"],
+        rows["period"],
+        rows["clock"],
+    )
+    return pd.Series([key in make_keys for key in keys], index=rows.index)
+
+
+def previous_season(season):
+    """'2025-26' for season '2026-27'."""
+    start = int(season[:4]) - 1
+    return f"{start}-{str(start + 1)[-2:]}"
 
 
 def _rates(counts, mix, ratios):
@@ -339,6 +381,8 @@ class Scoring:
         priors=None,
         team_shock_sd=TEAM_SHOOTING_SHOCK_SD,
         defense_events=False,
+        prior_box=None,
+        prior_pbp=None,
     ):
         """
         box: one row per player per game from load_playerlogs, with
@@ -353,11 +397,14 @@ class Scoring:
         defense_events: pull opponent turnover and shooting-foul shares toward
              this defense. False leaves the play mix on the offense alone.
              Live default is off: the Dec 4–22 replay did not improve.
+        prior_box, prior_pbp: last season, used only when the current season
+             has no games before the date being scored.
         """
         self.half_life = half_life
         self.priors = {**PRIORS, **(priors or {})}
         self.team_shock_sd = _shock_sd(team_shock_sd)
         self.defense_events = bool(defense_events)
+        self.prior = None
 
         box = box[box["min"] > 0].copy()
         box["game_date"] = pd.to_datetime(box["game_date"])
@@ -402,6 +449,15 @@ class Scoring:
             self.ratios |= {"trip3_rate": ("trip3", "ft_trip"), "and1_rate": ("and1", "fgm")}
         self.counts = list(dict.fromkeys(self.mix + [c for pair in self.ratios.values() for c in pair]))
         self.box = box.sort_values("game_date")
+        if prior_box is not None:
+            self.prior = Scoring(
+                prior_box,
+                prior_pbp,
+                half_life=self.half_life,
+                priors=priors,
+                team_shock_sd=self.team_shock_sd,
+                defense_events=self.defense_events,
+            )
 
     @classmethod
     def from_logs(cls, season=None, **kwargs):
@@ -420,10 +476,27 @@ class Scoring:
                 events = load_built_events(season)
                 if events is not None:
                     kwargs["pbp"] = events
+            if "prior_box" not in kwargs:
+                prior = previous_season(season)
+                prior_logs = load_playerlogs()
+                prior_logs = prior_logs[prior_logs["season_year"].eq(prior)]
+                if not prior_logs.empty:
+                    kwargs["prior_box"] = prior_logs.loc[:, _BOX_COLUMNS]
+                    if "prior_pbp" not in kwargs and kwargs.get("pbp") is not None:
+                        kwargs["prior_pbp"] = load_built_events(prior)
         return cls(logs.loc[:, _BOX_COLUMNS], **kwargs)
 
-    def _games(self, before):
+    def _season_started(self, before):
+        return before is None or not self._current_games(before).empty
+
+    def _current_games(self, before):
         return self.box if before is None else self.box[self.box["game_date"] < pd.Timestamp(before)]
+
+    def _games(self, before):
+        current = self._current_games(before)
+        if current.empty and self.prior is not None:
+            return self.prior.box
+        return current
 
     def league_rates(self, before=None):
         totals = self._games(before)[self.counts].sum().to_frame().T
@@ -469,7 +542,11 @@ class Scoring:
         rates, then shrunk to the league rate with DEFENSE_PRIORS shots. Empty
         when there is no zone feed with teams or no game for this team yet.
         """
-        if self.defense_box is None or team_id is None:
+        if team_id is None:
+            return {}
+        if not self._season_started(before) and self.prior is not None:
+            return self.prior.defense(team_id, before=None)
+        if self.defense_box is None:
             return {}
         games = self.defense_box
         if before is not None:
