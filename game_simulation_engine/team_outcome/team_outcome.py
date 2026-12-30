@@ -61,8 +61,15 @@ class TeamOutcome:
         self.points = sim_scores["home_pts"] + sim_scores["away_pts"]
 
     def box_score(self, side):
-        """Return the average box score with a TOTAL row."""
-        p = self.players[self.players["team"] == side]
+        """Return the average box score with a TOTAL row.
+
+        Overtime can push a simulated team past 240 minutes. Minutes in this
+        table are scaled so each simulation's team total is 240; counting
+        stats stay as simulated.
+        """
+        p = self.players[self.players["team"] == side].copy()
+        totals = p.groupby("sim")["min"].transform("sum")
+        p["min"] = p["min"] * (240.0 / totals.where(totals > 0, 240.0))
         box = p.groupby("player_id")[COUNTS].mean().sort_values("min", ascending=False)
         box.loc["TOTAL"] = box.sum()
         box = _add_pcts(box)

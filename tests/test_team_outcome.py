@@ -134,3 +134,53 @@ def test_summary_reports_monte_carlo_standard_errors(outcome):
     assert summary["home_win_mc_se"] == summary["away_win_mc_se"] == 0.25
     assert summary["overtime"] == 0.25
     assert summary["overtime_mc_se"] == pytest.approx(math.sqrt(0.25 * 0.75 / 4))
+
+
+def _minute_box_rows(sim, team, minutes, pts):
+    rows = []
+    for player_id, minutes_played in enumerate(minutes, start=1):
+        rows.append(
+            {
+                "sim": sim,
+                "team": team,
+                "player_id": player_id,
+                "min": minutes_played,
+                "pts": pts,
+                "fgm": 1,
+                "fga": 2,
+                "fg3m": 0,
+                "fg3a": 1,
+                "ftm": 0,
+                "fta": 0,
+                "oreb": 1,
+                "dreb": 2,
+                "reb": 3,
+                "ast": 1,
+                "tov": 1,
+            }
+        )
+    return rows
+
+
+def test_box_score_team_minutes_stay_at_240_when_overtime_adds_minutes():
+    regulation = [40.0, 40.0, 40.0, 40.0, 40.0, 40.0]
+    overtime = [45.0, 45.0, 45.0, 45.0, 45.0, 40.0]
+    players = pd.DataFrame(
+        _minute_box_rows(0, "home", regulation, 10)
+        + _minute_box_rows(1, "home", overtime, 12)
+        + _minute_box_rows(0, "away", regulation, 9)
+        + _minute_box_rows(1, "away", overtime, 11)
+    )
+    games = pd.DataFrame(
+        {
+            "sim": [0, 1],
+            "home_pts": [100, 110],
+            "away_pts": [98, 108],
+            "ot": [0, 1],
+        }
+    )
+    box = TeamOutcome(players, games).box_score("home")
+    assert box.loc["TOTAL", "min"] == pytest.approx(240.0)
+    assert box.drop(index="TOTAL")["min"].sum() == pytest.approx(240.0)
+    assert (box.drop(index="TOTAL")["min"] <= 48.0 + 1e-9).all()
+    assert box.loc[1, "pts"] == pytest.approx(11.0)

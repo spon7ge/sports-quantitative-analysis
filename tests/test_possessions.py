@@ -276,6 +276,12 @@ def test_notebooks_fit_pace_on_true_possessions():
     assert "team_games=team_games_from_possessions(" in sources["main.ipynb"]
     assert "team_games=built_season_file(" not in sources["main.ipynb"]
     assert "team_games=built_season_file(" in sources["slate.ipynb"]
+    assert 'outcome.box_score("away")' in sources["main.ipynb"]
+    assert 'outcome.box_score("home")' in sources["main.ipynb"]
+    assert "pinnacle_pre_tip_lines" not in sources["main.ipynb"]
+    assert "minute_distribution.summary" not in sources["main.ipynb"]
+    assert "outcome.summary()" not in sources["main.ipynb"]
+    assert "tonight.head()" not in sources["main.ipynb"]
 
 
 def test_team_games_from_possessions_counts_true_possessions(tmp_path):
