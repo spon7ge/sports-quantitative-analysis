@@ -36,6 +36,8 @@ python -m src.scrapers.rotowire_nba_odds --seasons 2026
 
 python -m src.scrapers.run_all_odds --league nba --every 15  
 
+python -m game_simulation_engine.possessions.historical --season 2026-27
+
 ------------------------------------------------------------------------------------------------------------------------------------------------------------
 .venv/bin/python scripts/write_nba_closing_lines.py 2026-11-23
 
